@@ -17,6 +17,9 @@
 #                          Ghi Page ID, nhiều Page ngăn cách bằng dấu phẩy. Bỏ trống = không có Page đặc biệt.
 #   USER_ACCESS_TOKEN_2    (không bắt buộc) token Meta/FB THỨ 2 (via khác) để theo dõi thêm Page của via đó.
 #                          Cần thêm nữa thì USER_ACCESS_TOKEN_3, _4, _5. Bỏ trống = chỉ dùng USER_ACCESS_TOKEN như cũ.
+#   SERIES_MODE            (không bắt buộc) true = tìm series theo đúng tên truyện trên web (chưa có thì tạo), mọi Part gắn series_id.
+#                          Mặc định false = như cũ. Áp dụng cho luồng đăng từng Part (không áp dụng cho PAGE6_CHAPTER_MODE).
+#   SERIES_CATEGORY_ID     (không bắt buộc) ID danh mục khi tạo series mới.
 #   LINK_LABEL             (không bắt buộc) chữ trước mỗi link truyện trên Telegram, {n} = số Part,
 #                          ví dụ "READ FULL PART {n} HERE:". Bỏ trống = "PART 2: link" như cũ.
 # =====================================================================================
@@ -53,6 +56,58 @@ USER_ACCESS_TOKENS = [("USER_ACCESS_TOKEN", USER_ACCESS_TOKEN)] + [
 _seen_tokens = set()
 USER_ACCESS_TOKENS = [(n, t) for n, t in USER_ACCESS_TOKENS if t and not (t in _seen_tokens or _seen_tokens.add(t))] \
     or [("USER_ACCESS_TOKEN", USER_ACCESS_TOKEN)]
+
+# Đổi user token trực tiếp qua chat Telegram của bot. Token đã lưu trong volume /data ưu tiên hơn biến môi trường.
+USER_TOKEN_FILE = "/data/user_tokens.json"
+_FB_TOKEN_RE = re.compile(r"\b(EAA[0-9A-Za-z]{30,})\b")
+
+
+def _set_user_token_slot(name, token, persist=True):
+    """Gắn token vào đúng slot (USER_ACCESS_TOKEN, _2 ... _5). persist=True thì ghi vào volume."""
+    global USER_ACCESS_TOKEN
+    for i, (n, _) in enumerate(USER_ACCESS_TOKENS):
+        if n == name:
+            USER_ACCESS_TOKENS[i] = (name, token)
+            break
+    else:
+        USER_ACCESS_TOKENS.append((name, token))
+    if name == "USER_ACCESS_TOKEN":
+        USER_ACCESS_TOKEN = token
+    cache = globals().get("_managed_pages_cache")
+    if cache is not None:
+        cache["at"] = 0.0  # buộc quét lại danh sách Page ở lần sau
+    if persist:
+        try:
+            try:
+                with open(USER_TOKEN_FILE, encoding="utf-8") as f:
+                    saved = json.load(f)
+            except (OSError, ValueError):
+                saved = {}
+            saved[name] = token
+            os.makedirs(os.path.dirname(USER_TOKEN_FILE), exist_ok=True)
+            tmp = USER_TOKEN_FILE + ".tmp"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(saved, f)
+            os.replace(tmp, USER_TOKEN_FILE)
+        except OSError as exc:
+            print(f"[TOKEN] không ghi được {USER_TOKEN_FILE}: {exc}", flush=True)
+            raise
+
+
+def _load_saved_user_tokens():
+    try:
+        with open(USER_TOKEN_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        return
+    for name, token in (saved or {}).items():
+        if name.startswith("USER_ACCESS_TOKEN") and isinstance(token, str) and token.strip():
+            _set_user_token_slot(name, token.strip(), persist=False)
+            print(f"[TOKEN] đang dùng token đã lưu cho {name}", flush=True)
+
+
+_load_saved_user_tokens()
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -79,6 +134,8 @@ def _parse_web_sites(raw):
 
 
 WEB_SITES = _parse_web_sites(os.getenv("WEB_SITES", ""))
+# Danh sách web gốc trong Railway. Dashboard chỉ THÊM/SỬA web theo host, không xóa web gốc.
+_ENV_WEB_SITES = dict(WEB_SITES)
 
 
 def _resolve_active_site():
@@ -211,11 +268,12 @@ def _ending_block(n):
 #   Ví dụ LINK_LABEL="READ FULL PART {n} HERE:" -> dòng "READ FULL PART 2 HERE:" rồi link ở dòng dưới.
 LINK_LABEL = os.getenv("LINK_LABEL", "").strip().strip('"').strip("'").strip()
 
-# Railway (không bắt buộc): LINK_PREFIX = chuỗi chèn NGAY TRƯỚC link gốc khi gửi Telegram.
-#   Ví dụ LINK_PREFIX="https://l.facebook.com/l.php?u="  -> link gửi đi thành
+# LINK_PREFIX = chuỗi chèn NGAY TRƯỚC link gốc khi gửi Telegram.
+#   Mặc định (không khai biến): "https://l.facebook.com/l.php?u=" -> link gửi đi thành
 #   "https://l.facebook.com/l.php?u=https://dailyspark.treeiq.biz/blog/..."
-#   (dán link gốc ngay sau dấu =, giữ nguyên không mã hoá). Bỏ trống = gửi link gốc như cũ.
-LINK_PREFIX = os.getenv("LINK_PREFIX", "").strip().strip('"').strip("'").strip()
+#   Muốn gửi link gốc, đặt LINK_PREFIX trên Railway thành để trống (giá trị rỗng, không xóa biến).
+LINK_PREFIX_DEFAULT = "https://l.facebook.com/l.php?u="
+LINK_PREFIX = os.getenv("LINK_PREFIX", LINK_PREFIX_DEFAULT).strip().strip('"').strip("'").strip()
 
 
 def _wrap_url(url):
@@ -292,6 +350,33 @@ ENABLE_AUTO_WEB_PUBLISH = False  # Chặn luồng web cũ; chỉ test qua API c�
 # Railway: SEND_STORY_TXT=true để gửi 3 file TXT ngay sau thông báo; false (mặc định) = ẩn.
 SEND_STORY_TXT_TELEGRAM = os.getenv("SEND_STORY_TXT", "false").strip().lower() in ("1", "true", "yes", "on")
 WEB_BASE_URL = ACTIVE_WEB_BASE_URL  # lấy từ WEB_API_URL
+# Domain công khai của site (nơi người đọc vào). Để trống = dùng WEB_BASE_URL.
+# Ví dụ: https://endlesschapters.idolsgift.com khi WEB_API_URL là https://endlesschapters.blogbio.app
+WEB_PUBLIC_URL = os.getenv("WEB_PUBLIC_URL", "").strip().rstrip("/")
+# Upload ảnh đại diện qua API công khai (token bsu_ do bên cung cấp web cấp). Trống = dùng cách admin cũ.
+WEB_UPLOAD_TOKEN = _clean_env_token(os.getenv("WEB_UPLOAD_TOKEN", ""))
+WEB_UPLOAD_URL = os.getenv("WEB_UPLOAD_URL", "https://storage.igallery.blog/api/v1/files").strip()
+WEB_UPLOAD_WEBSITE = os.getenv("WEB_UPLOAD_WEBSITE", "").strip()  # trống = host của WEB_API_URL
+# Chế độ API mới (tài liệu /api/posts + /api/series + storage). CHỈ bật cho website dùng API mới:
+# bật khi có WEB_UPLOAD_TOKEN hoặc WEB_API_V2=true. Website khác giữ đúng logic cũ.
+# Website đã xác nhận dùng API mới: bật MẶC ĐỊNH trong code, không cần chỉnh từng người.
+# Thêm web khác (tên miền, cách nhau bằng dấu phẩy) bằng biến WEB_API_V2_HOSTS nếu cần.
+WEB_API_V2_HOSTS = {h.strip().lower() for h in ("endlesschapters.blogbio.app," + os.getenv("WEB_API_V2_HOSTS", "")).split(",") if h.strip()}
+_WEB_API_V2_ENV = os.getenv("WEB_API_V2", "").strip().lower()  # true/false ghi đè mặc định (để trống = theo web)
+
+
+def _v2_default():
+    """Mặc định API mới: biến WEB_API_V2 nếu có khai; không thì bật khi có token upload hoặc web nằm trong WEB_API_V2_HOSTS."""
+    if _WEB_API_V2_ENV in ("1", "true", "yes", "on"):
+        return True
+    if _WEB_API_V2_ENV in ("0", "false", "no", "off"):
+        return False
+    if WEB_UPLOAD_TOKEN:
+        return True
+    return (urlparse(WEB_BASE_URL or "").hostname or "").lower() in WEB_API_V2_HOSTS
+
+
+WEB_API_V2 = _v2_default()
 # Chỉ Epic Stories (Page số 6) được phép thử đăng web; tất cả Page khác chỉ TXT.
 # Tắt ngay bằng ENABLE_PAGE6_WEB_TEST=false trên Railway.
 ENABLE_PAGE6_WEB_TEST = os.getenv("ENABLE_WEB_PUBLISH", os.getenv("ENABLE_PAGE6_WEB_TEST", "false")).strip().lower() in ("1", "true", "yes", "on")  # tên cũ vẫn dùng được
@@ -300,6 +385,9 @@ PAGE6_TEST_MARKER = "/data/page6_web_test_one_post.json"
 # Chỉ cho phép khôi phục lỗi validation HTTP 422 permalink thiếu của phiên bản cũ.
 PAGE6_FIX_422_PERMALINK = os.getenv("PAGE6_FIX_422_PERMALINK", "true").strip().lower() in ("true", "1", "yes", "on")
 PAGE6_CHAPTER_MODE = os.getenv("PAGE6_CHAPTER_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
+# Series (luồng normal): SERIES_MODE=true -> tìm series theo tên truyện trên web, chưa có thì tạo; mọi Part gắn series_id.
+SERIES_MODE = os.getenv("SERIES_MODE", "false").strip().lower() in ("1", "true", "yes", "on")
+SERIES_CATEGORY_ID = os.getenv("SERIES_CATEGORY_ID", "").strip()  # tùy chọn: ID danh mục cho series mới
 PAGE6_TEST_MAX_AGE_HOURS = float(os.getenv("PAGE6_TEST_MAX_AGE_HOURS", "3"))  # nhận cả bài vừa đăng trước lúc deploy
 # Sau khi 3 Part đã tạo xong mà bước nối chương / gửi link lỗi: thử lại sau N giây (an toàn, không tạo lại bài).
 PAGE6_LINK_RETRY_SECONDS = int(os.getenv("PAGE6_LINK_RETRY_SECONDS", "300"))
@@ -454,6 +542,9 @@ STORY_CLAIMED_FILE = "/data/story_claimed_posts.json"
 STORY_PROGRESS_DIR = "/data/story_progress"
 LINKED_RECHECK_SECONDS = 1800  # bài ĐÃ có link: 30 phút mới kiểm tra lại (trước đây 1 phút) để giảm chi phí
 STORY_RETRY_SECONDS = 60  # thử lại sau 60 giây để không phải chờ 15 phút
+# Mỗi lần viết truyện lỗi là tốn tiền OpenAI: lùi dần (60s, 2p, 4p, ...) và DỪNG hẳn sau STORY_MAX_ATTEMPTS lần.
+STORY_MAX_ATTEMPTS = int(os.getenv("STORY_MAX_ATTEMPTS", "5"))
+STORY_RETRY_MAX_SECONDS = int(os.getenv("STORY_RETRY_MAX_SECONDS", "900"))
 ERROR_ONCE_FILE = "/data/error_once_keys.json"
 ENABLE_PAID_GENERATION = True  # chỉ đánh dấu sau khi TXT đủ Part 2+3+4 đã gửi thành công
 
@@ -951,6 +1042,7 @@ def _dash_heartbeat():
             "link_prefix": LINK_PREFIX or "",
             "web_api_url": ACTIVE_WEB_BASE_URL or "",
             "web_hosts": sorted(WEB_SITES.keys()),
+            "web_api_v2": bool(WEB_API_V2),
         }
         if MEDIA_RULES_ENABLED:
             config["video"] = {"rules": THRESHOLD_RULES_VIDEO, "comment_only": COMMENT_ONLY_THRESHOLD_VIDEO}
@@ -1033,7 +1125,8 @@ def _resolve_active_from(sites, web_api_url):
 def _recompute_web(web_sites_raw, web_api_url):
     """Nạp nóng cấu hình web (danh sách web + web đang dùng). Trả (host, có_token?, đổi gì)."""
     global WEB_SITES, ACTIVE_WEB_BASE_URL, ACTIVE_WEB_TOKEN, WEB_BASE_URL, BIOBLOG_API_TOKEN, ARTICLE_LINK_DOMAINS
-    sites = _parse_web_sites(web_sites_raw)
+    # Ghép web gốc (Railway) với web nhập trên dashboard theo host: web mới chỉ cần nhập trên dashboard.
+    sites = {**_ENV_WEB_SITES, **_parse_web_sites(web_sites_raw)}
     base, token = _resolve_active_from(sites, web_api_url)
     changed = []
     if sites != WEB_SITES:
@@ -1055,7 +1148,7 @@ def _apply_config_override(ov):
     global THRESHOLD_RULES, THRESHOLD_RULES_VIDEO, THRESHOLD_RULES_PHOTO
     global COMMENT_ONLY_THRESHOLD, COMMENT_ONLY_THRESHOLD_VIDEO, COMMENT_ONLY_THRESHOLD_PHOTO
     global ONLY_POSTS_NEWER_THAN_HOURS, LINK_LABEL, LINK_PREFIX, SEND_STORY_TXT_TELEGRAM, ENABLE_SPIKE_ALERT
-    global VERTICAL_TRIGGERS_ALERT
+    global VERTICAL_TRIGGERS_ALERT, STORY_TARGET_WORDS, WEB_API_V2
     d = _ENV_DEFAULTS
     if not d:
         return
@@ -1071,6 +1164,22 @@ def _apply_config_override(ov):
     spike = _as_bool(ov.get("spike"), d["spike"]) if has else d["spike"]
     vertical_link = _as_bool(ov.get("vertical_link"), d["vertical_link"]) if has else d["vertical_link"]
     # Web: chỉ ghi đè khi dashboard khai rõ; để trống -> giữ nguyên cấu hình web trong Railway.
+    target_words = _as_int(ov.get("target_words"), d["target_words"]) if (has and ov.get("target_words") not in (None, "")) else d["target_words"]
+    media = {}
+    for kind in ("video", "photo"):
+        r_key, c_key = f"{kind}_rules", f"{kind}_comment_only"
+        if has and ov.get(r_key):
+            media[r_key] = _parse_rules(str(ov.get(r_key)), d[r_key])
+        elif not MEDIA_RULES_ENABLED and not (has and r_key in ov):
+            media[r_key] = rules  # không đặt riêng: theo ngưỡng chính mới
+        else:
+            media[r_key] = d[r_key]
+        if has and ov.get(c_key) not in (None, ""):
+            media[c_key] = _as_int(ov.get(c_key), d[c_key])
+        elif not MEDIA_RULES_ENABLED and not (has and c_key in ov):
+            media[c_key] = comment_only
+        else:
+            media[c_key] = d[c_key]
     web_sites_raw = str(ov.get("web_sites") or "").strip() if (has and str(ov.get("web_sites") or "").strip()) else d["web_sites_raw"]
     web_api_url = str(ov.get("web_api_url") or "").strip() if (has and str(ov.get("web_api_url") or "").strip()) else d["web_api_url"]
 
@@ -1093,6 +1202,17 @@ def _apply_config_override(ov):
     if post_hours != ONLY_POSTS_NEWER_THAN_HOURS:
         ONLY_POSTS_NEWER_THAN_HOURS = post_hours
         changed.append(f"{post_hours}h")
+    if target_words != STORY_TARGET_WORDS:
+        STORY_TARGET_WORDS = target_words
+        changed.append(f"độ dài={target_words}")
+    if media["video_rules"] != THRESHOLD_RULES_VIDEO or media["video_comment_only"] != COMMENT_ONLY_THRESHOLD_VIDEO:
+        THRESHOLD_RULES_VIDEO = media["video_rules"]
+        COMMENT_ONLY_THRESHOLD_VIDEO = media["video_comment_only"]
+        changed.append("ngưỡng video")
+    if media["photo_rules"] != THRESHOLD_RULES_PHOTO or media["photo_comment_only"] != COMMENT_ONLY_THRESHOLD_PHOTO:
+        THRESHOLD_RULES_PHOTO = media["photo_rules"]
+        COMMENT_ONLY_THRESHOLD_PHOTO = media["photo_comment_only"]
+        changed.append("ngưỡng ảnh")
     if link_label != LINK_LABEL:
         LINK_LABEL = link_label
         changed.append("LINK_LABEL")
@@ -1108,6 +1228,12 @@ def _apply_config_override(ov):
     if vertical_link != VERTICAL_TRIGGERS_ALERT:
         VERTICAL_TRIGGERS_ALERT = vertical_link
         changed.append(f"dựng-đứng-tạo-link={vertical_link}")
+    # Công tắc API mới theo nhân viên: có khóa web_api_v2 trên dashboard thì dùng, không có thì về biến Railway.
+    v2_default = _v2_default()
+    v2_want = _as_bool(ov.get("web_api_v2"), v2_default) if (has and "web_api_v2" in ov) else v2_default
+    if v2_want != WEB_API_V2:
+        WEB_API_V2 = v2_want
+        changed.append(f"API mới={'BẬT' if v2_want else 'TẮT'}")
     if changed:
         print(f"[CONFIG-SYNC] Áp dụng ({'dashboard' if has else 'mặc định Railway'}): {', '.join(changed)}", flush=True)
 
@@ -1141,95 +1267,388 @@ _CMD_PENDING = {}          # {"p": {...}} — thay đổi đang chờ xác nhậ
 _CMD_PENDING_TTL = 300
 _CMD_CONFIRM = ("ok", "có", "xác nhận", "xac nhan", "lưu", "luu")
 _CMD_CANCEL = ("hủy", "huỷ", "huy", "không", "khong")
-_CMD_TERMS_CMT = r"(?:cmt|comment|comments|bình luận|binh luan)"
-_CMD_TERMS_VIEW = r"(\d+(?:[.,]\d+)?)\s*(k|nghìn|ngàn|nghin)?\s*(?:view|views|lượt xem|luot xem)"
+_CMD_TERMS_CMT = r"(?:cmts?|comments?|bình luận|binh luan|bình luân|bl)"
+_CMD_NUM = r"\d{1,3}(?:[.,]\d{3})+|\d+(?:[.,]\d+)?"
+_CMD_SUF = r"(k|nghìn|ngàn|nghin|tr|triệu|trieu|m)"
+_CMD_VIEW_WORD = r"(?:views?|lượt xem|luot xem|lx|lượt|luot)"
+_CMD_TERMS_VIEW = r"(" + _CMD_NUM + r")\s*" + _CMD_SUF + r"?\s*" + _CMD_VIEW_WORD + r"\b"
+_CMD_SPLIT = r"\s*(?:\bhoặc\b|\bhoac\b|\bhay\b|\bor\b|\bhoặt\b|\bhoăc\b|\||;|\n|/)\s*"
+
+
+def _cmd_to_num(s, suf=None):
+    """'2.000' -> 2000 (dấu chấm/phẩy ngăn nghìn); '1.5' + k -> 1500; '1' + tr -> 1000000."""
+    s = (s or "").strip()
+    if suf:
+        v = float(s.replace(",", "."))
+        v *= 1_000_000 if suf in ("tr", "triệu", "trieu", "m") else 1000
+    elif re.fullmatch(r"\d{1,3}(?:[.,]\d{3})+", s):
+        v = float(re.sub(r"[.,]", "", s))
+    else:
+        v = float(s.replace(",", "."))
+    return int(round(v))
+
+
+def _cmd_find_views(clause):
+    """Trả (số view, (đầu, cuối)) hoặc (None, None). Nhận 'N k view' và 'view N'."""
+    m = re.search(_CMD_TERMS_VIEW, clause)
+    if m:
+        return _cmd_to_num(m.group(1), m.group(2)), m.span()
+    m = re.search(r"(?:views?|lượt xem|luot xem|lx)\s*:?\s*(" + _CMD_NUM + r")\s*" + _CMD_SUF + r"?", clause)
+    if m:
+        return _cmd_to_num(m.group(1), m.group(2)), m.span()
+    return None, None
+
+
+def _cmd_find_cmt(clause):
+    """Số cmt trong mệnh đề (nói 'không cmt' là 0). None nếu không nhắc tới."""
+    if re.search(r"(không|khong|ko)\s*" + _CMD_TERMS_CMT, clause):
+        return 0
+    m = re.search(r"(" + _CMD_NUM + r")\s*" + _CMD_TERMS_CMT, clause)
+    if m:
+        return _cmd_to_num(m.group(1))
+    m = re.search(_CMD_TERMS_CMT + r"\s*:?\s*(" + _CMD_NUM + r")", clause)
+    if m:
+        return _cmd_to_num(m.group(1))
+    return None
 
 
 def _cmd_parse(text):
     """'1k view và 60cmt hoặc 5k view và 0cmt' -> ('1000/60, 5000/0', comment_only|None, lỗi).
-    Mỗi mệnh đề cách nhau bởi 'hoặc' là một điều kiện (OR). 'báo luôn N cmt' đặt mốc báo luôn."""
+    Mỗi mệnh đề cách nhau bởi 'hoặc' là một điều kiện (OR). 'báo luôn N cmt' đặt mốc báo luôn.
+    Ngưỡng 0 view được chấp nhận khi có cmt (chỉ xét số cmt)."""
     t = (text or "").lower().strip()
     cmt_only = None
-    m = (re.search(r"(?:báo luôn|bao luon|luôn báo|luon bao)\D{0,15}(\d+)\s*" + _CMD_TERMS_CMT, t)
-         or re.search(r"(\d+)\s*" + _CMD_TERMS_CMT + r"\D{0,15}(?:báo luôn|bao luon)", t))
+    op = r"\s*(?:>=|≥|>|=|:)?\s*"   # cho phép "comment >50", "cmt: 50", "comment ≥ 50"
+    m = (re.search(r"(?:báo luôn|bao luon|luôn báo|luon bao)\D{0,25}?" + _CMD_TERMS_CMT + op + "(" + _CMD_NUM + ")", t)
+         or re.search(r"(?:báo luôn|bao luon|luôn báo|luon bao)\D{0,25}?(" + _CMD_NUM + r")\s*" + _CMD_TERMS_CMT, t)
+         or re.search(r"(?:báo luôn|bao luon|luôn báo|luon bao)\D{0,25}?(" + _CMD_NUM + r")(?!\s*(?:view|lượt|luot))", t)
+         or re.search(r"(" + _CMD_NUM + r")\s*" + _CMD_TERMS_CMT + r"\D{0,15}(?:báo luôn|bao luon)", t)
+         or re.search(_CMD_TERMS_CMT + op + "(" + _CMD_NUM + r")\D{0,15}(?:báo luôn|bao luon)", t))
     if m:
-        cmt_only = int(m.group(1))
+        cmt_only = _cmd_to_num(m.group(m.lastindex))
         t = t.replace(m.group(0), " ")
     rules = []
-    for clause in re.split(r"\s*(?:hoặc|hoac|;|\n)\s*", t):
-        mv = re.search(_CMD_TERMS_VIEW, clause)
-        if not mv:
+    for clause in re.split(_CMD_SPLIT, t):
+        if not clause.strip():
             continue
-        views = float(mv.group(1).replace(",", "."))
-        if mv.group(2):
-            views *= 1000
-        mc = re.search(r"(\d+)\s*" + _CMD_TERMS_CMT, clause)
-        cmts = int(mc.group(1)) if mc else 0
-        rules.append((int(round(views)), cmts))
+        views, span = _cmd_find_views(clause)
+        if views is None:
+            if not re.search(_CMD_NUM + r"\s*" + _CMD_TERMS_CMT + "|" + _CMD_TERMS_CMT + r"\s*:?\s*\d", clause):
+                continue
+            views, rest = 0, clause
+        else:
+            rest = clause[:span[0]] + " " + clause[span[1]:]
+        cmts = _cmd_find_cmt(rest)
+        rules.append((views, 0 if cmts is None else cmts))
     if not rules:
-        return "", cmt_only, "Không đọc được ngưỡng view."
-    if any(v <= 0 or v > 10_000_000 or c < 0 or c > 1_000_000 for v, c in rules):
-        return "", cmt_only, "Số không hợp lệ (view 1–10.000.000, cmt 0–1.000.000)."
+        return "", cmt_only, "Không đọc được ngưỡng view hoặc cmt."
+    if any(v == 0 and c == 0 for v, c in rules):
+        if all(v == 0 and c == 0 for v, c in rules):
+            return "", cmt_only, "Ngưỡng 0 view phải kèm số cmt (ví dụ 0 view và 20 cmt)."
+        rules = [(v, c) for v, c in rules if not (v == 0 and c == 0)]   # "0 view hoặc 20 cmt": bỏ "0 view" trống
+    if any(v < 0 or v > 10_000_000 or c < 0 or c > 1_000_000 for v, c in rules):
+        return "", cmt_only, "Số không hợp lệ (view 0–10.000.000, cmt 0–1.000.000)."
+    # "0 view và N cmt" = chỉ theo comment -> thay vào mốc "báo luôn" (không tạo ngưỡng view)
+    zero = [c for v, c in rules if v == 0]
+    rules = [(v, c) for v, c in rules if v > 0]
+    if zero and cmt_only is None:
+        cmt_only = max(zero)
     if cmt_only is not None and not (0 <= cmt_only <= 1_000_000):
         return "", cmt_only, "Mốc báo luôn không hợp lệ."
     return ", ".join(f"{v}/{c}" for v, c in rules), cmt_only, ""
 
 
-def _cmd_help():
-    return ("Cách chỉnh điều kiện báo:\n"
-            "• Gửi: 1k view và 60cmt hoặc 5k view và 0cmt\n"
-            "• Thêm mốc báo luôn: báo luôn 100 cmt\n"
-            "• xem — xem điều kiện đang dùng\n"
-            "• mặc định — về cấu hình mặc định\n"
-            "Bot sẽ hiện bản xem trước, trả lời OK để lưu, HỦY để bỏ.")
+_CMD_CONFIRM_WORDS = {"ok", "oke", "okê", "okie", "đồng ý", "dong y", "xác nhận", "xac nhan", "lưu", "luu",
+                      "chốt", "chot", "được", "duoc", "yes", "ừ", "uh", "đúng", "đúng rồi", "ừm"}
+_CMD_CANCEL_WORDS = {"hủy", "huỷ", "huy", "thôi", "thoi", "không", "khong", "bỏ", "bo", "đừng", "dung", "thôi đi", "no"}
+_CMD_CHANGE_VERBS = ("đổi", "doi", "chỉnh", "chinh", "sửa", "sua", "thành", "thanh", "đặt", "dat", "set",
+                     "lên", "len", "xuống", "xuong", "tăng", "tang", "giảm", "giam", "muốn", "muon", "bật", "bat", "tắt", "tat")
+_CMD_QUERY_WORDS = ("hiện", "hien", "đang", "dang", "bây giờ", "bay gio", "là gì", "la gi", "bao nhiêu", "bao nhieu",
+                    "thế nào", "the nao", "ra sao", "xem", "cho biết", "cho biet", "cho xem", "?", "nào", "nao",
+                    "check", "kiểm tra", "kiem tra", "xem lại", "xem lai", "coi", "kiểm", "kiem", "soát", "soat")
+_CMD_TOPIC_WORDS = ("điều kiện", "dieu kien", "ngưỡng", "nguong", "mốc", "moc", "báo", "bao", "view", "cmt", "luôn", "luon",
+                    "txt", "dựng", "dung", "giờ", "gio", "độ dài", "do dai", "video", "ảnh", "anh", "thông báo", "thong bao", "thông", "thong")
+_CMD_RESET_WORDS = ("mặc định", "mac dinh", "ban đầu", "ban dau", "như cũ", "nhu cu", "reset", "khôi phục", "khoi phuc")
+_CMD_HELP_WORDS = ("hướng dẫn", "huong dan", "help", "cách", "cach", "làm sao", "lam sao", "hỏi gì", "hoi gi")
+
+
+def _cmd_has(low, words):
+    return any(w in low for w in words)
+
+
+def _cmd_onoff(clause):
+    """True/False nếu mệnh đề nói bật/tắt, None nếu không nói."""
+    if re.search(r"\b(tắt|tat|không|khong|off|bỏ|bo)\b", clause):
+        return False
+    if re.search(r"\b(bật|bat|mở|mo|có|co|on)\b", clause):
+        return True
+    return None
+
+
+def _cmd_parse_all(raw):
+    """Tách một tin nhắn thành các thay đổi cài đặt. Trả (changes, errors).
+    changes: {khóa_override: giá_trị}; giá trị None nghĩa là bỏ ghi đè (về mặc định / theo chung)."""
+    changes, errors, main = {}, [], []
+    for clause in re.split(r"[;\n]|,(?!\d)", raw):
+        cl = clause.strip()
+        lc = cl.lower()
+        if not lc:
+            continue
+        mm = re.search(r"(?i)\b(video|ảnh|anh)\b", cl)
+        if mm:
+            kind = "video" if mm.group(1).lower() == "video" else "photo"
+            label = "Video" if kind == "video" else "Ảnh"
+            rest = re.sub(r"(?i)\b(video|ảnh|anh)\b", " ", cl, count=1)
+            if re.search(r"(?i)theo chung|mặc định|mac dinh|bỏ riêng|bo rieng", rest):
+                changes[f"{kind}_rules"] = None
+                changes[f"{kind}_comment_only"] = None
+                continue
+            rules, cmt, err = _cmd_parse(rest)
+            if err:
+                if cmt is not None:
+                    changes[f"{kind}_comment_only"] = cmt
+                else:
+                    errors.append(f"{label}: {err}")
+                continue
+            if rules:
+                changes[f"{kind}_rules"] = rules
+            if cmt is not None:
+                changes[f"{kind}_comment_only"] = cmt
+            continue
+        if re.search(r"(?i)\btxt\b", cl):
+            v = _cmd_onoff(lc)
+            if v is None:
+                errors.append("TXT: hãy nói rõ bật hoặc tắt")
+            else:
+                changes["send_txt"] = v
+            continue
+        if re.search(r"(?i)dựng đứng|dung dung", cl):
+            v = _cmd_onoff(lc)
+            if v is None:
+                errors.append("dựng đứng: hãy nói rõ bật hoặc tắt")
+            elif re.search(r"(?i)link", cl):
+                changes["vertical_link"] = v
+            else:
+                changes["spike"] = v
+            continue
+        ml = re.search(r"(?i)(\d{3,5})\s*(?:từ|tu)\b", cl) or re.search(r"(?i)(?:độ dài|do dai|dài|dai)\D{0,12}(\d{3,5})", cl)
+        if ml and not re.search(r"(?i)view|cmt", cl):
+            n = int(ml.group(1))
+            if 500 <= n <= 10000:
+                changes["target_words"] = n
+            else:
+                errors.append("độ dài truyện phải từ 500 đến 10.000 từ")
+            continue
+        mh = re.search(r"(?i)(\d{1,3})\s*(?:giờ|gio|h)\b", cl)
+        if mh and not re.search(r"(?i)view|cmt", cl):
+            n = int(mh.group(1))
+            if 1 <= n <= 720:
+                changes["post_hours"] = n
+            else:
+                errors.append("số giờ phải từ 1 đến 720")
+            continue
+        has_v = _cmd_find_views(lc)[0] is not None
+        has_c = _cmd_find_cmt(lc) is not None
+        if main and has_c and not has_v and _cmd_find_views(main[-1].lower())[0] is not None \
+                and _cmd_find_cmt(main[-1].lower()) is None:
+            main[-1] = main[-1] + " và " + cl       # "1k view, 60 cmt" = một điều kiện
+            continue
+        main.append(cl)
+    if main:
+        rules, cmt, err = _cmd_parse(" hoặc ".join(main))
+        if not err:
+            if rules:
+                changes["alert_rules"] = rules
+            if cmt is not None:
+                changes["comment_only"] = cmt
+        elif cmt is not None:
+            changes["comment_only"] = cmt
+        elif not changes:
+            errors.append(err)
+    return changes, errors
+
+
+def _cmd_fmt_rules(rules):
+    out = []
+    for part in rules.split(", "):
+        v, c = part.split("/")
+        out.append(f"≥ {int(v):,} view & ≥ {c} cmt".replace(",", "."))
+    return " hoặc ".join(out)
+
+
+def _cmd_preview(changes):
+    lines = []
+    if "alert_rules" in changes:
+        lines.append(f"• Ngưỡng chính: {_cmd_fmt_rules(changes['alert_rules'])}")
+    if "comment_only" in changes:
+        lines.append(f"• Báo luôn khi comment > {changes['comment_only']}")
+    if "video_rules" in changes:
+        lines.append("• Video: theo chung" if changes["video_rules"] is None
+                     else f"• Video: {_cmd_fmt_rules(changes['video_rules'])}")
+    if "video_comment_only" in changes and changes["video_comment_only"] is not None:
+        lines.append(f"• Video báo luôn khi comment > {changes['video_comment_only']}")
+    if "photo_rules" in changes:
+        lines.append("• Ảnh: theo chung" if changes["photo_rules"] is None
+                     else f"• Ảnh: {_cmd_fmt_rules(changes['photo_rules'])}")
+    if "photo_comment_only" in changes and changes["photo_comment_only"] is not None:
+        lines.append(f"• Ảnh báo luôn khi comment > {changes['photo_comment_only']}")
+    if "post_hours" in changes:
+        lines.append(f"• Chỉ xét bài trong {changes['post_hours']} giờ")
+    if "send_txt" in changes:
+        lines.append(f"• Gửi file TXT: {'Bật' if changes['send_txt'] else 'Tắt'}")
+    if "spike" in changes:
+        lines.append(f"• Báo dựng đứng: {'Bật' if changes['spike'] else 'Tắt'}")
+    if "vertical_link" in changes:
+        lines.append(f"• Dựng đứng tạo link: {'Bật' if changes['vertical_link'] else 'Tắt'}")
+    if "target_words" in changes:
+        lines.append(f"• Độ dài truyện: {changes['target_words']} từ")
+    return "Xem trước thay đổi:\n" + "\n".join(lines)
+
+
+def _cmd_help(header="Bạn có thể nhắn các câu sau:"):
+    return (header + "\n"
+            "• Đổi ngưỡng: \"1k view và 60cmt\" hoặc \"1k view và 60cmt hoặc 5k view và 0cmt\"\n"
+            "• Báo luôn: \"báo luôn 100 cmt\" hoặc \"0 view và 20 cmt\"\n"
+            "• Video: \"video 2k view và 30cmt\" · Ảnh: \"ảnh 3k view\"\n"
+            "• Video / ảnh theo chung: \"video theo chung\" · \"ảnh theo chung\"\n"
+            "• Bài trong: \"bài trong 72 giờ\"\n"
+            "• Gửi file TXT: \"bật txt\" hoặc \"tắt txt\"\n"
+            "• Dựng đứng: \"bật dựng đứng\" hoặc \"tắt dựng đứng\"\n"
+            "• Dựng đứng tạo link: \"bật dựng đứng tạo link\" hoặc \"tắt dựng đứng tạo link\"\n"
+            "• Độ dài truyện: \"2500 từ\"\n"
+            "• Xem điều kiện đang dùng: \"điều kiện hiện tại là gì\" hoặc \"check lại điều kiện thông báo\"\n"
+            "• Về mặc định: \"đưa về mặc định\"\n"
+            "Sau khi bạn gửi thay đổi, bot hiện bản xem trước. Trả lời OK để lưu, HỦY để bỏ.")
 
 
 def _cmd_current():
-    rules = ", ".join(f"{r['min_views']}/{r['min_comments']}" for r in THRESHOLD_RULES)
-    return f"Điều kiện đang dùng: {rules or '—'}\nBáo luôn khi comment > {COMMENT_ONLY_THRESHOLD}."
+    def fr(rules):
+        return ", ".join(f"{r['min_views']}/{r['min_comments']}" for r in rules) or "—"
+    lines = [
+        f"• Ngưỡng chính: {fr(THRESHOLD_RULES)}",
+        f"• Báo luôn khi comment > {COMMENT_ONLY_THRESHOLD}",
+        f"• Video: {fr(THRESHOLD_RULES_VIDEO)} · báo luôn > {COMMENT_ONLY_THRESHOLD_VIDEO}",
+        f"• Ảnh: {fr(THRESHOLD_RULES_PHOTO)} · báo luôn > {COMMENT_ONLY_THRESHOLD_PHOTO}",
+        f"• Chỉ xét bài trong {ONLY_POSTS_NEWER_THAN_HOURS} giờ",
+        f"• Gửi file TXT: {'Bật' if SEND_STORY_TXT_TELEGRAM else 'Tắt'}",
+        f"• Báo dựng đứng: {'Bật' if ENABLE_SPIKE_ALERT else 'Tắt'}",
+        f"• Dựng đứng tạo link: {'Bật' if VERTICAL_TRIGGERS_ALERT else 'Tắt'}",
+        f"• Độ dài truyện: {STORY_TARGET_WORDS} từ",
+    ]
+    return "Điều kiện đang dùng:\n" + "\n".join(lines)
+
+
+def _cmd_token_preview(raw, token, message_id=None):
+    """Kiểm tra user token mới rồi chờ xác nhận OK/HỦY. Không bao giờ in token ra chat hay log."""
+    m = re.search(r"token\s*(\d)", raw, re.I)
+    n = int(m.group(1)) if m else 1
+    if not 1 <= n <= 5:
+        return "Số slot token chỉ từ 1 đến 5. Ví dụ: token 2 EAA..."
+    slot = "USER_ACCESS_TOKEN" if n == 1 else f"USER_ACCESS_TOKEN_{n}"
+    # Xóa tin chứa token khỏi chat (bot có thể không được phép xóa tin của người dùng; khi đó báo người dùng xóa tay)
+    deleted = False
+    if message_id:
+        try:
+            dr = requests.post(f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/deleteMessage",
+                               data={"chat_id": COMMAND_CHAT_ID, "message_id": message_id}, timeout=15)
+            deleted = dr.status_code == 200
+        except Exception:
+            deleted = False
+    try:
+        r = requests.get(f"{GRAPH_URL}/me", params={"fields": "id,name", "access_token": token}, timeout=20)
+        me = r.json() if r.content else {}
+    except Exception:
+        return "Không kiểm tra được token (lỗi mạng). Thử gửi lại sau."
+    if not isinstance(me, dict) or "id" not in me or me.get("error"):
+        return "Token không hợp lệ hoặc đã hết hạn. Lấy token mới rồi gửi lại."
+    try:
+        pr = requests.get(f"{GRAPH_URL}/me/accounts", params={"fields": "id", "limit": 100, "access_token": token}, timeout=20)
+        page_count = len((pr.json() or {}).get("data", [])) if pr.status_code == 200 else 0
+    except Exception:
+        page_count = 0
+    _CMD_PENDING["p"] = {"kind": "token", "slot": slot, "token": token,
+                         "expires": time.time() + _CMD_PENDING_TTL}
+    msg = (f"Token thuộc tài khoản: {me.get('name') or me.get('id')} (quản lý {page_count} Page trong lần kiểm tra này).\n"
+           f"Sẽ dùng cho {slot} và thay token cũ.")
+    if not deleted:
+        msg += "\n⚠ Bot không xóa được tin chứa token. Bạn hãy xóa tin đó khỏi chat."
+    return msg + "\n\nTrả lời OK để lưu, HỦY để bỏ (hết hạn sau 5 phút)."
+
+
+def _cmd_token_apply(p):
+    try:
+        _set_user_token_slot(p["slot"], p["token"], persist=True)
+    except OSError as exc:
+        return f"Không lưu được token trên bot: {str(exc)[:120]}. Báo admin kiểm tra volume /data."
+    print(f"[TOKEN] đã cập nhật {p['slot']} (không ghi giá trị token)", flush=True)
+    return "Đã lưu token. Bot sẽ dùng token mới ở lần quét Page tiếp theo."
 
 
 def _cmd_save(p):
-    body = {"reset": True} if p.get("reset") else {"alert_rules": p["rules"], "comment_only": p["comment_only"]}
+    body = {"reset": True} if p.get("reset") else dict(p.get("changes") or {})
     r = requests.post(f"{DASHBOARD_URL}/api/rules/{_dash_emp()}", json=body,
                       headers={"X-Dashboard-Key": DASHBOARD_KEY}, timeout=20)
-    return r.status_code == 200
+    return r.status_code, (r.text or "")[:150]
 
 
-def _cmd_handle(text):
-    low = text.strip().lower()
+def _cmd_handle(text, message_id=None):
+    """Hiểu ý người dùng theo nghĩa: hỏi điều kiện, đổi một hoặc nhiều mục, về mặc định, xác nhận/hủy, đổi token."""
+    raw = " ".join(text.split())
+    low = raw.lower()
+    core = " ".join(re.sub(r"[^\w\sà-ỹ]", " ", low).split())
     now = time.time()
-    if low in _CMD_CONFIRM:
+    has_num = bool(re.search(r"\d", low))
+    words = core.split()
+
+    tm = _FB_TOKEN_RE.search(raw)
+    if tm:
+        return _cmd_token_preview(raw, tm.group(1), message_id)
+
+    if not has_num and words and (core in _CMD_CONFIRM_WORDS or (words[0] in _CMD_CONFIRM_WORDS and len(words) <= 3)):
         p = _CMD_PENDING.pop("p", None)
         if not p or now > p["expires"]:
-            return "Không có thay đổi nào đang chờ xác nhận (hoặc đã hết hạn). Gửi lại điều kiện nhé."
+            return "Hiện không có thay đổi nào đang chờ xác nhận. Bạn muốn đổi mục nào?"
+        if p.get("kind") == "token":
+            return _cmd_token_apply(p)
         try:
-            ok = _cmd_save(p)
+            status, body = _cmd_save(p)
         except Exception as exc:
             return f"Lưu thất bại (lỗi mạng): {str(exc)[:120]}. Thử lại sau."
-        return "Đã lưu. Bot sẽ áp dụng trong khoảng 90 giây." if ok else "Dashboard từ chối lưu. Báo admin kiểm tra."
-    if low in _CMD_CANCEL:
-        _CMD_PENDING.pop("p", None)
-        return "Đã hủy, giữ nguyên điều kiện cũ."
-    if low in ("help", "hướng dẫn", "huong dan", "?"):
-        return _cmd_help()
-    if low in ("xem", "hiện tại", "hien tai"):
+        if status == 200:
+            return "Đã lưu. Bot sẽ áp dụng trong khoảng 90 giây."
+        print(f"[CMD] dashboard trả {status}: {body}", flush=True)
+        return f"Dashboard từ chối lưu (mã {status}). Báo admin kiểm tra."
+    if not has_num and core in _CMD_CANCEL_WORDS:
+        if _CMD_PENDING.pop("p", None):
+            return "Đã hủy, giữ nguyên điều kiện cũ."
+        return "Không có gì để hủy. Điều kiện vẫn như cũ."
+
+    toggle_cue = (_cmd_has(low, ("dựng đứng", "dung dung", "txt", "theo chung"))
+                  and _cmd_has(low, ("bật", "bat", "tắt", "tat", "mở", "mo", "có", "co", "không", "khong")))
+    if has_num or toggle_cue:
+        changes, errors = _cmd_parse_all(raw)
+        cue = _cmd_has(low, _CMD_CHANGE_VERBS) or _cmd_has(low, _CMD_TOPIC_WORDS)
+        if changes or (errors and cue and has_num):
+            if not changes:
+                return (f"Mình chưa đọc được ({'; '.join(errors)}).\n"
+                        "Ví dụ: 1k view và 60cmt hoặc 5k view và 0cmt")
+            _CMD_PENDING["p"] = {"changes": changes, "reset": False, "expires": now + _CMD_PENDING_TTL}
+            msg = _cmd_preview(changes)
+            if errors:
+                msg += "\n\n⚠ Chưa hiểu phần: " + "; ".join(errors)
+            return msg + "\n\nTrả lời OK để lưu, HỦY để bỏ (hết hạn sau 5 phút)."
+
+    if not has_num and _cmd_has(low, _CMD_RESET_WORDS):
+        _CMD_PENDING["p"] = {"reset": True, "changes": {}, "expires": now + _CMD_PENDING_TTL}
+        return "Sẽ đưa toàn bộ điều kiện về cấu hình mặc định của bot. Trả lời OK để xác nhận, HỦY để bỏ (5 phút)."
+
+    if core in ("xem", "hiện tại", "hien tai") or (_cmd_has(low, _CMD_TOPIC_WORDS) and _cmd_has(low, _CMD_QUERY_WORDS)):
         return _cmd_current()
-    if low in ("mặc định", "mac dinh", "reset"):
-        _CMD_PENDING["p"] = {"reset": True, "expires": now + _CMD_PENDING_TTL}
-        return "Sẽ đưa điều kiện về cấu hình mặc định. Trả lời OK để xác nhận, HỦY để bỏ (5 phút)."
-    rules, cmt_only, err = _cmd_parse(text)
-    if err:
-        return f"{err}\n\n{_cmd_help()}"
-    _CMD_PENDING["p"] = {"rules": rules, "comment_only": cmt_only, "expires": now + _CMD_PENDING_TTL}
-    lines = []
-    for part in rules.split(", "):
-        v, c = part.split("/")
-        lines.append(f"• ≥ {int(v):,} view và ≥ {c} cmt".replace(",", "."))
-    cmt_line = (f"Báo luôn khi comment > {cmt_only}" if cmt_only is not None
-                else f"Báo luôn: giữ nguyên ({COMMENT_ONLY_THRESHOLD})")
-    return ("Xem trước điều kiện mới:\n" + "\n".join(lines) + "\n" + cmt_line
-            + "\n\nTrả lời OK để lưu, HỦY để bỏ (hết hạn sau 5 phút).")
+
+    if _cmd_has(low, _CMD_HELP_WORDS) or _cmd_has(low, ("lệnh", "lenh", "danh sách", "danh sach", "menu", "làm được gì", "lam duoc gi", "dùng sao", "dung sao")):
+        return _cmd_help()
+
+    return _cmd_help("Mình chưa hiểu ý bạn. Đây là các câu bạn có thể nhắn:")
 
 
 def _cmd_reply(text):
@@ -1267,10 +1686,10 @@ def _command_loop():
                 if (msg.get("date") or 0) < _CMD_STARTED_AT - 5:
                     continue  # bỏ tin cũ gửi trước khi bot khởi động
                 text = msg.get("text") or ""
-                if not text or len(text) > 300:
+                if not text or (len(text) > 300 and not _FB_TOKEN_RE.search(text)):
                     continue
                 try:
-                    _cmd_reply(_cmd_handle(text))
+                    _cmd_reply(_cmd_handle(text, msg.get("message_id")))
                 except Exception as exc:
                     print(f"[CMD] lỗi xử lý tin: {exc}", flush=True)
                     _cmd_reply("Có lỗi khi xử lý lệnh. Thử lại sau.")
@@ -1288,7 +1707,10 @@ def start_dashboard_reporter():
                          "web_sites_raw": os.getenv("WEB_SITES", ""),
                          "web_api_url": (os.getenv("WEB_API_URL") or os.getenv("WEB_BASE_URL") or "").strip(),
                          "send_txt": SEND_STORY_TXT_TELEGRAM, "spike": ENABLE_SPIKE_ALERT,
-                         "vertical_link": VERTICAL_TRIGGERS_ALERT}
+                         "vertical_link": VERTICAL_TRIGGERS_ALERT,
+                         "target_words": STORY_TARGET_WORDS,
+                         "video_rules": THRESHOLD_RULES_VIDEO, "video_comment_only": COMMENT_ONLY_THRESHOLD_VIDEO,
+                         "photo_rules": THRESHOLD_RULES_PHOTO, "photo_comment_only": COMMENT_ONLY_THRESHOLD_PHOTO}
         threading.Thread(target=_dash_sender, name="dashboard", daemon=True).start()
         threading.Thread(target=_config_sync_loop, name="config-sync", daemon=True).start()
         if COMMAND_CHAT_ID and TELEGRAM_BOT_TOKEN:
@@ -1651,9 +2073,9 @@ def generate_valid_part(story_context: str, part_number: int):
 
     ok, reason = _validate_part(raw, part_number)
     if ok:
-        resolve_error_alert(f"openai_api_part_{part_number}_failed", f"OpenAI đã viết được Part {part_number} trở lại.")
-        resolve_error_alert(f"openai_part_{part_number}_generation_failed", f"Đã tạo được Part {part_number}.")
-        resolve_error_alert(f"openai_part_{part_number}_validation_failed", f"Part {part_number} đã đạt kiểm tra nội dung.")
+        resolve_error_alert(f"openai_api_part_{part_number}_failed", f"OpenAI đã viết được Part {part_number} trở lại.", quiet=True)
+        resolve_error_alert(f"openai_part_{part_number}_generation_failed", f"Đã tạo được Part {part_number}.", quiet=True)
+        resolve_error_alert(f"openai_part_{part_number}_validation_failed", f"Part {part_number} đã đạt kiểm tra nội dung.", quiet=True)
         print(f"[OPENAI] Part {part_number} validation: {reason}")
         return raw
 
@@ -1782,6 +2204,8 @@ def _migrate_old_checkpoint(state):
 
 def _retry_due(post_id):
     state = _load_progress(post_id)
+    if state.get("gave_up"):
+        return False  # đã thử đủ số lần: dừng, chờ người xử lý (không tốn thêm tiền OpenAI)
     return time.time() >= float(state.get("retry_after", 0))
 
 
@@ -1817,20 +2241,6 @@ def _cache_read(caption):
             return dict(entry["parts"])
     except (OSError, ValueError, TypeError, AttributeError):
         pass
-    # Tận dụng checkpoint cũ đã hoàn thành (không mua lại API).
-    if os.path.isdir(STORY_PROGRESS_DIR):
-        for filename in os.listdir(STORY_PROGRESS_DIR):
-            if not re.fullmatch(r"[A-Za-z0-9_]+\.json", filename):
-                continue
-            try:
-                with open(os.path.join(STORY_PROGRESS_DIR, filename), encoding="utf-8") as f:
-                    state = json.load(f)
-                if (_normalized_caption(state.get("caption", "")) == _normalized_caption(caption)
-                        and _valid_cached_parts(state.get("parts"))):
-                    _cache_write(caption, state["parts"])
-                    return dict(state["parts"])
-            except (OSError, ValueError, TypeError, AttributeError):
-                continue
     return None
 
 
@@ -1879,6 +2289,10 @@ def _send_pending_alert(post_id, alert_text, note, links_included=False):
         return True
     with TELEGRAM_GROUP_LOCK:
         print(f"[ALERT-SEND] {post_id}: gửi Telegram BÀI ĐANG LÊN" + (" kèm link truyện." if links_included else "."))
+        # Các ghi chú bị dời (đã chờ) gộp vào CHUNG tin BÀI ĐANG LÊN, không gửi thành tin riêng.
+        held = [str(x).strip() for x in (state.get("deferred_notes") or []) if str(x).strip()]
+        if held:
+            note = "\n".join(([note] if note else []) + held)
         if not send_telegram_message(_alert_with_note(alert_text, note)):
             return False
         key = state.get("alert_key")
@@ -1887,6 +2301,8 @@ def _send_pending_alert(post_id, alert_text, note, links_included=False):
             save_notified(already_notified)
         state = _load_progress(post_id)
         state.pop("alert_pending", None)
+        if held:
+            state.pop("deferred_notes", None)
         if links_included:
             state["page6_api_links_sent"] = True
         _save_progress(post_id, state)
@@ -2209,6 +2625,28 @@ def _download_facebook_image(image_url):
     raise RuntimeError("Không nhận diện được ảnh PNG/JPEG/WebP từ Facebook")
 
 
+def _web_upload_via_storage(raw, content_type, ext, post_id):
+    """Upload ảnh qua API công khai của website (tài liệu: POST storage.../api/v1/files, token bsu_).
+    Trả về URL vĩnh viễn của ảnh (không phải fbcdn hết hạn). Không cần đăng nhập admin."""
+    website = WEB_UPLOAD_WEBSITE or urlparse(WEB_BASE_URL).hostname or ""
+    fname = f"fb_{post_id.replace('_', '-')}.{ext}"
+    resp = requests.post(
+        WEB_UPLOAD_URL,
+        headers={"Authorization": "Bearer " + WEB_UPLOAD_TOKEN, "Accept": "application/json"},
+        data={"provider": "blog", "website": website},
+        files={"file": (fname, raw, content_type)},
+        timeout=100,
+    )
+    if resp.status_code not in (200, 201):
+        raise RuntimeError(f"Upload ảnh lỗi HTTP {resp.status_code}: {resp.text[:200]}")
+    body = resp.json() if resp.content else {}
+    data = body.get("data", body) if isinstance(body, dict) else {}
+    url = data.get("url") if isinstance(data, dict) else None
+    if not isinstance(url, str) or not url.startswith("https://"):
+        raise RuntimeError("Upload ảnh không trả URL HTTPS")
+    return url
+
+
 def _web_upload_featured_image(session, post_id, page_token):
     image_url = _facebook_original_image(post_id, page_token)
     if not image_url:
@@ -2216,6 +2654,8 @@ def _web_upload_featured_image(session, post_id, page_token):
             return WEB_POST_IMAGE_URL
         raise RuntimeError("Không lấy được ảnh gốc Facebook; dừng đăng web")
     raw, content_type, ext = _download_facebook_image(image_url)
+    if WEB_UPLOAD_TOKEN:
+        return _web_upload_via_storage(raw, content_type, ext, post_id)
     names = [f"fb_{post_id.replace('_', '-')}.{ext}", f"fb-{int(time.time())}.{ext}", f"img-{int(time.time())}.{ext}"]
     resp = None
     for attempt, fname in enumerate(names, 1):
@@ -2296,7 +2736,7 @@ def _web_create_post(session, title, body_html, image_url, slug=""):
     return {"url": link, "id": record.get("id"), "slug": record.get("slug")}
 
 
-def _web_update_chapter(session, post_record, title, description, image_url, prev_slug="", next_slug=""):
+def _web_update_chapter(session, post_record, title, description, image_url, prev_slug="", next_slug="", series_id=None):
     """PUT đúng payload đã quan sát trong DevTools, với slug chương liền kề."""
     post_id = post_record.get("id")
     if not post_id or not post_record.get("slug"):
@@ -2304,7 +2744,8 @@ def _web_update_chapter(session, post_record, title, description, image_url, pre
     payload = {"title": title, "slug": post_record["slug"], "description": description,
                "is_active": WEB_POSTS_PUBLIC, "is_home": False, "is_top": False,
                "image": image_url, "selected_categories": [], "selected_tags": [],
-               "seo_description": None, "seo_keywords": None, "seo_title": None, "series_id": None,
+               "seo_description": None, "seo_keywords": None, "seo_title": None,
+               "series_id": int(series_id) if series_id else None,
                "next_chapter": next_slug, "prev_chapter": prev_slug, "version": "1"}
     response = session.put(f"{WEB_BASE_URL}/admin/api/v1/posts/{post_id}", json=payload,
         headers={"Origin": WEB_BASE_URL, "Referer": f"{WEB_BASE_URL}/admin/posts/{post_id}/edit"}, timeout=45)
@@ -2503,12 +2944,27 @@ def generate_and_send_story_continuation(page_name: str, post_id: str, caption: 
                                 ("⚠️ Tạo truyện chưa xong (bot tự thử lại) — link truyện sẽ gửi sau." if not SEND_STORY_TXT_TELEGRAM
                                  else "⚠️ Tạo truyện chưa xong (bot tự thử lại) — file TXT và link truyện sẽ gửi sau."))
         state = _load_progress(post_id)
-        if state and str(post_id) not in story_completed:
-            state["retry_after"] = time.time() + STORY_RETRY_SECONDS
+        if state and str(post_id) not in story_completed and not ok:
+            attempts = int(state.get("story_attempts", 0)) + 1
+            state["story_attempts"] = attempts
+            delay = min(STORY_RETRY_SECONDS * (2 ** (attempts - 1)), STORY_RETRY_MAX_SECONDS)
+            state["retry_after"] = time.time() + delay
+            if attempts >= STORY_MAX_ATTEMPTS:
+                state["gave_up"] = True
+                state.pop("retry_after", None)
+                send_error_alert(
+                    f"story_gaveup_{post_id}",
+                    f"Bài {post_id}: viết truyện lỗi {attempts} lần liên tiếp, bot DỪNG tự thử để không tốn thêm tiền OpenAI. "
+                    f"Cần xem log và xử lý tay (sau khi sửa, xóa 'gave_up' trong checkpoint để bot thử lại).")
             try:
                 _save_progress(post_id, state)
             except OSError as exc:
                 print(f"[STORY] Không lưu được lịch thử lại {post_id}: {exc}")
+        elif state and str(post_id) not in story_completed:
+            try:
+                _save_progress(post_id, state)
+            except OSError as exc:
+                print(f"[STORY] Không lưu được trạng thái {post_id}: {exc}")
 
 
 # ==================== BÁO LỖI TELEGRAM ====================
@@ -2581,13 +3037,19 @@ def send_error_alert(error_key: str, text: str):
     return bool(ok)
 
 
-def resolve_error_alert(error_key: str, description: str = ""):
-    """Gọi khi phần việc đó chạy lại bình thường. Chỉ gửi tin nếu lỗi từng được báo. Gửi ngoài khóa."""
+def resolve_error_alert(error_key: str, description: str = "", quiet: bool = False):
+    """Gọi khi phần việc đó chạy lại bình thường. Chỉ gửi tin nếu lỗi từng được báo. Gửi ngoài khóa.
+    quiet=True: chỉ xóa trạng thái lỗi, KHÔNG gửi "ĐÃ KHẮC PHỤC" (dùng cho lỗi nội bộ từng phần)."""
     key = str(error_key)
     with _ERROR_LOCK:
         state = _error_status.get(key)
         if state not in ("active", "legacy"):
             return False
+        if quiet:
+            _error_status.pop(key, None)
+            _save_error_status()
+            _dash_event("resolved", key=key, text=_mask_secrets(description or key)[:500])
+            return True
         if state == "legacy":
             _error_status.pop(key, None)
             _save_error_status()
@@ -3722,6 +4184,14 @@ def check_all_pages():
             # làm notified bị lẫn giữa "đã gửi Telegram" và "chỉ bị skip vì có link".
             # Vì vậy notified cũ không được phép chặn một bài đạt ngưỡng trước khi link được xác minh.
             link_status = post_already_has_link(post_id, page_id, page_token, message)
+            if link_status is None:
+                time.sleep(3)  # Facebook lỗi thoáng qua (giới hạn tốc độ) thường qua sau vài giây
+                link_status = post_already_has_link(post_id, page_id, page_token, message)
+            if link_status is None and not (str(post_id) in story_completed or os.path.exists(_progress_path(post_id))):
+                # Bot CHƯA từng xử lý bài này (không có checkpoint, không có trong danh sách đã hoàn tất):
+                # không có bằng chứng bài đã có link nên tiếp tục, tránh chặn vô thời hạn vì lỗi API comment.
+                print(f"[LINK-UNVERIFIED-PROCEED] [{page_name}] {post_id}: Facebook không trả comment; bài mới với bot -> tiếp tục.")
+                link_status = False
             if link_status is not None:
                 resolve_error_alert(f"qualified_link_check_{post_id}", f"Bài {post_id} đã kiểm tra được comment/link.")
             if link_status is None:
@@ -3929,7 +4399,66 @@ def _web_rejection(status, text):
     return None
 
 
-def _page6_bioblog_create(post_id, part, title, content, image_url, permalink, prev_slug=""):
+def _series_id_for_story(state, post_id, base_title, image_url):
+    """Trả series_id của truyện: tìm theo đúng tên trên web, chưa có thì tạo. Lưu vào checkpoint để mọi Part dùng chung.
+    SERIES_MODE tắt -> trả None (giữ hành vi cũ). Lỗi thì raise để chưa đăng Part nào (tránh Part mồ côi ngoài series)."""
+    if not SERIES_MODE:
+        return None
+    if state.get("series_id"):
+        return int(state["series_id"])
+    if not BIOBLOG_API_TOKEN:
+        raise RuntimeError("Thiếu BIOBLOG_API_TOKEN để tạo series")
+    headers = {"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"}
+    want = re.sub(r"\s+", " ", base_title).strip().lower()
+    found = None
+    series_params = {"search": base_title[:100]}
+    if WEB_API_V2:
+        series_params["author"] = BIOBLOG_AUTHOR_USERNAME  # API mới: chỉ lấy series của đúng tài khoản nhân viên
+    resp = requests.get(WEB_BASE_URL + "/api/series", params=series_params,
+                        headers=headers, timeout=40)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Tra cứu series lỗi HTTP {resp.status_code}")
+    obj = resp.json()
+    for item in (obj.get("data") or []) if isinstance(obj, dict) else []:
+        if re.sub(r"\s+", " ", str(item.get("name", ""))).strip().lower() == want:
+            found = int(item["id"])
+            break
+    if found is None:
+        payload = {"title": base_title, "description": "", "seo_title": base_title[:150],
+                   "seo_description": "", "seokeyword": ""}
+        if image_url and image_url.startswith("https://"):
+            payload["feature_image"] = image_url
+        if SERIES_CATEGORY_ID.isdigit():
+            payload["category_id"] = int(SERIES_CATEGORY_ID)
+        if WEB_API_V2:
+            payload["author"] = BIOBLOG_AUTHOR_USERNAME  # API mới: series thuộc đúng tài khoản nhân viên
+        # Không retry POST: nếu lần này tạo được nhưng mất phản hồi, lần sau tra cứu theo tên sẽ thấy series đó.
+        resp = requests.post(WEB_BASE_URL + "/api/series", json=payload, headers=headers, timeout=40)
+        if resp.status_code not in (200, 201):
+            raise RuntimeError(f"Tạo series lỗi HTTP {resp.status_code}: {resp.text[:200]}")
+        data = resp.json()
+        data = data.get("data", data) if isinstance(data, dict) else {}
+        found = int(data.get("id"))
+    state["series_id"] = found
+    _save_progress(post_id, state)
+    print(f"[SERIES] {post_id}: dùng series id={found} cho truyện {base_title!r}", flush=True)
+    return found
+
+
+def _bioblog_delete_post(post_id):
+    """API mới: DELETE /api/posts {"id": ...}. Chỉ dùng thủ công (dọn bài mồ côi), KHÔNG tự gọi."""
+    if not WEB_API_V2:
+        raise RuntimeError("Xóa bài qua API chỉ bật cho website API mới")
+    resp = requests.delete(WEB_BASE_URL + "/api/posts",
+                           headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN,
+                                    "Accept": "application/json", "Content-Type": "application/json"},
+                           json={"id": int(post_id)}, timeout=40)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Xóa bài lỗi HTTP {resp.status_code}: {resp.text[:200]}")
+    return True
+
+
+def _page6_bioblog_create(post_id, part, title, content, image_url, permalink, prev_slug="", series_id=None):
     # (Giữ lại để tương thích; luồng normal hiện tạo bài qua admin API để có id nối chương.)
     if image_url and not image_url.startswith("https://"):
         raise RuntimeError("Ảnh đại diện không phải HTTPS; không tạo bài BioBlog")
@@ -3939,6 +4468,8 @@ def _page6_bioblog_create(post_id, part, title, content, image_url, permalink, p
         payload["feature_image"] = image_url  # không có ảnh thì vẫn đăng bài (thêm ảnh tay sau)
     if prev_slug:
         payload["prev_chapter"] = prev_slug  # API: slug của bài chương trước
+    if series_id:
+        payload["series_id"] = int(series_id)
     # Không retry POST vì request có thể đã tạo bài dù mất phản hồi.
     resp = requests.post(WEB_BASE_URL + "/api/posts",
         headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
@@ -3956,10 +4487,20 @@ def _page6_bioblog_create(post_id, part, title, content, image_url, permalink, p
     slug = data.get("slug")
     # Ưu tiên link server trả về; thiếu thì ghép https://<domain>/blog/<slug>
     # (server ghép permalink + author thành slug, ví dụ ...-collapse6-026).
+    public_base = WEB_PUBLIC_URL or WEB_BASE_URL
     if not url and slug:
-        url = WEB_BASE_URL + "/blog/" + str(slug).lstrip("/")
-    if not url or urlparse(str(url)).netloc != urlparse(WEB_BASE_URL).netloc:
-        raise RuntimeError("BioBlog không trả link thuộc domain đã cấu hình; cần kiểm tra thủ công")
+        url = public_base + "/blog/" + str(slug).lstrip("/")
+    # Bài ĐÃ được tạo trên web lúc này: KHÔNG raise ở đây, nếu raise thì bài web thành mồ côi và dễ bị đăng lại.
+    # Domain API (WEB_API_URL) và domain công khai (WEB_PUBLIC_URL) có thể khác nhau; chỉ cảnh báo.
+    if not WEB_API_V2:
+        # Website cũ: giữ nguyên hành vi cũ (dừng nếu link không đúng domain).
+        if not url or urlparse(str(url)).netloc != urlparse(WEB_BASE_URL).netloc:
+            raise RuntimeError("BioBlog không trả link thuộc domain đã cấu hình; cần kiểm tra thủ công")
+    else:
+        allowed_hosts = {urlparse(WEB_BASE_URL).netloc, urlparse(public_base).netloc}
+        if url and urlparse(str(url)).netloc not in allowed_hosts:
+            print(f"[WEB-DOMAIN] {post_id}: link {url} khác domain đã cấu hình {sorted(allowed_hosts)}; "
+                  "đặt WEB_PUBLIC_URL nếu domain công khai khác domain API.", flush=True)
     print(f"[SLUG] permalink gửi={permalink!r}, slug server trả={slug!r}", flush=True)
     # API trả id ở trường "postId" (không phải "id").
     return {"id": data.get("postId") or data.get("post_id") or data.get("id"), "slug": slug, "url": str(url),
@@ -4051,7 +4592,8 @@ def _page6_publish_chapter_batch(post_id, state):
             page = next((p for p in get_managed_pages() if str(p.get("id")) == page_id), None)
             if not page or not page.get("access_token"):
                 raise RuntimeError("Thiếu Facebook Page token để tải ảnh")
-            session = _web_login()
+            # Có WEB_UPLOAD_TOKEN thì upload qua API công khai, không cần đăng nhập admin.
+            session = None if WEB_UPLOAD_TOKEN else _web_login()
             image_url = _web_upload_featured_image(session, post_id, page["access_token"])
             if not isinstance(image_url, str) or not image_url.startswith("https://"):
                 raise RuntimeError("Ảnh upload không có HTTPS URL")
@@ -4160,7 +4702,7 @@ def publish_page6_bioblog_test(post_id):
     base_title = _story_title(state["parts"]["2"])
     titles = {n: _web_part_title(base_title, n, page_number) for n in STORY_PARTS}
     # Slug nguồn như bản đầu: theo tiêu đề, bỏ hậu tố AUTHOR_CODE (server ghép author vào slug cuối).
-    slugs = {n: _page6_permalink(titles[n]) for n in STORY_PARTS}
+    slugs = _page6_plan_slugs(post_id, state, titles)
     if len(set(slugs.values())) != len(STORY_PARTS):
         raise RuntimeError("Trùng permalink giữa các Part")
 
@@ -4190,6 +4732,8 @@ def publish_page6_bioblog_test(post_id):
 
     # Tạo theo thứ tự Part 2 -> 3 -> 4, mỗi bài gửi prev_chapter = slug bài trước (API hỗ trợ).
     for n in STORY_PARTS:
+        if SERIES_MODE and not state.get("series_id"):
+            series_id = _series_id_for_story(state, post_id, base_title, image_url)
         k = str(n)
         if posts.get(k, {}).get("url"):
             continue
@@ -4205,7 +4749,8 @@ def publish_page6_bioblog_test(post_id):
         posts[k] = {"request_started": True, "started_at": datetime.now(timezone.utc).isoformat()}
         _save_progress(post_id, state)
         try:
-            result = _page6_bioblog_create(post_id, n, titles[n], body, image_url, slugs[n], prev_slug)
+            result = _page6_bioblog_create(post_id, n, titles[n], body, image_url, slugs[n], prev_slug,
+                                           series_id=state.get("series_id"))
         except WebRejected:
             posts.pop(k, None)  # web đã từ chối -> chắc chắn chưa tạo Part này, gỡ dấu để thử lại an toàn
             _save_progress(post_id, state)
@@ -4252,6 +4797,78 @@ def publish_page6_bioblog_test(post_id):
             _save_progress(post_id, state)
     return True
 
+def _page6_slug_exists(permalink):
+    """Kiểm tra slug (permalink + AUTHOR_SLUG_SUFFIX) đã có trên web chưa. Chỉ đọc.
+    404 = còn trống; lỗi khác = dừng để không đăng với thông tin chưa rõ."""
+    slug = permalink + AUTHOR_SLUG_SUFFIX
+    resp = requests.get(WEB_BASE_URL + "/api/posts/" + slug,
+        headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"}, timeout=40)
+    if resp.status_code == 404:
+        return False
+    if resp.status_code == 200:
+        return True
+    raise RuntimeError(f"Không kiểm tra được slug {slug!r}: HTTP {resp.status_code}")
+
+
+def _letters_tag(seed, offset=0, length=4):
+    """Chuỗi 4 chữ cái a–z lấy từ sha1(seed): không có số, ổn định giữa các lần chạy."""
+    h = hashlib.sha1(str(seed).encode("utf-8")).hexdigest()
+    return "".join(chr(ord("a") + int(c, 16) % 26) for c in h[offset:offset + length])
+
+
+def _page6_plan_slugs(post_id, state, titles):
+    """Chọn permalink cho từng Part MỘT LẦN rồi lưu checkpoint.
+    Nguyên nhân web thêm "-3": hai Page cùng AUTHOR_CODE đăng cùng một truyện (cache truyện cho ra cùng tiêu đề)
+    nên slug trùng; web tự thêm số. Ở đây nếu slug gốc đã có thì thêm hậu tố ngắn theo post_id."""
+    planned = state.setdefault("page6_slugs", {})
+    # Hậu tố chỉ dùng CHỮ CÁI a–z (không số), lấy từ hash của post_id để ổn định khi chạy lại
+    tag1 = _letters_tag(post_id, 0)
+    tag2 = _letters_tag(post_id, 4)
+    created = state.get("page6_api_posts") or {}
+    for n in STORY_PARTS:
+        k = str(n)
+        if planned.get(k):
+            continue
+        base = _page6_permalink(titles[n])
+        rec = created.get(k) or {}
+        if rec.get("slug"):  # Part đã tạo từ trước: giữ slug thật, không đoán lại
+            current = str(rec["slug"])
+            planned[k] = current[:-len(AUTHOR_SLUG_SUFFIX)] if current.endswith(AUTHOR_SLUG_SUFFIX) else base
+            continue
+        for cand in (base, f"{base}-{tag1}", f"{base}-{tag2}"):
+            if not _page6_slug_exists(cand):
+                planned[k] = cand
+                break
+        else:
+            raise RuntimeError(f"Part {n}: mọi slug dự kiến đều đã tồn tại; cần kiểm tra thủ công")
+    _save_progress(post_id, state)
+    return {n: planned[str(n)] for n in STORY_PARTS}
+
+
+def _page6_bioblog_update_post(rec, title, content, image_url, permalink):
+    """Sửa nội dung bài qua API công khai (token) và GIỮ NGUYÊN slug.
+    Lý do không dùng trang quản trị: PUT admin không gửi author nên server gán bài cho tài khoản đăng nhập (Admin);
+    và đăng nhập admin có thể thất bại. API này nhận author cố định, theo tài liệu: không gửi author thì bài bị gán cho
+    tài khoản của token."""
+    if not rec.get("id"):
+        raise RuntimeError("Thiếu id bài để cập nhật")
+    payload = {"title": title, "content": content, "permalink": permalink,
+               "author": BIOBLOG_AUTHOR_USERNAME}
+    if image_url:
+        payload["feature_image"] = image_url
+    resp = requests.put(WEB_BASE_URL + f"/api/posts/{rec['id']}",
+        headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
+        json=payload, timeout=65)
+    if resp.status_code != 200:
+        raise RuntimeError(f"BioBlog PUT post_id={rec['id']} HTTP {resp.status_code}: {re.sub(r'<[^>]+>', ' ', resp.text or '')[:200]}")
+    obj = resp.json() if resp.content else {}
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    slug = data.get("slug") if isinstance(data, dict) else None
+    if slug and rec.get("slug") and str(slug) != str(rec["slug"]):
+        raise RuntimeError(f"Sửa bài làm đổi slug {rec['slug']!r} -> {slug!r}; dừng để không đổi link đã đăng")
+    print(f"[NAV-FIX] post_id={rec['id']} đã sửa nội dung, author={BIOBLOG_AUTHOR_USERNAME!r}, slug giữ {rec.get('slug')!r}", flush=True)
+
+
 def _page6_fix_text_nav(post_id, state, titles, image_url, base_body):
     """Đối chiếu link PREVIOUS/NEXT đã chèn với link thật. Nếu web đặt slug khác dự đoán (ví dụ trùng tên),
     thử sửa nội dung qua trang quản trị; không sửa được thì báo Telegram để sửa tay. Không tạo lại bài."""
@@ -4270,14 +4887,14 @@ def _page6_fix_text_nav(post_id, state, titles, image_url, base_body):
     if wrong:
         print(f"[TEXT-NAV] {post_id}: link chữ sai ở Part {wrong}; thử sửa qua trang quản trị", flush=True)
         try:
-            session = _web_login()
             for n in wrong:
                 rec = posts[str(n)]
+                planned = state.get("page6_slugs", {}).get(str(n)) or _page6_permalink(titles[n])
+                if rec.get("slug") != planned + AUTHOR_SLUG_SUFFIX:
+                    raise RuntimeError(f"Part {n} có slug {rec.get('slug')!r} khác slug dự kiến; không sửa tự động để không đổi link")
                 if not rec.get("id"):
                     rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
-                _web_update_chapter(session, rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual), image_url,
-                                    prev_slug=posts[str(n - 1)]["slug"] if n > 2 else "",
-                                    next_slug=posts[str(n + 1)]["slug"] if n < LAST_PART else "")
+                _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual), image_url, planned)
                 rec["nav_used"] = {str(m): actual[m] for m in STORY_PARTS if m != n}
                 _save_progress(post_id, state)
         except Exception as exc:
@@ -4485,15 +5102,71 @@ def _page6_try_publish_once_unlocked(post_id):
                              f"Bài {post_id}: đã gửi yêu cầu tạo bài nhưng chưa rõ kết quả; dừng để tránh đăng trùng, kiểm tra web thủ công: " + str(exc)[:400])
         return False
 
+PROGRESS_KEEP_DAYS = float(os.getenv("PROGRESS_KEEP_DAYS", "3"))
+_last_progress_prune = 0.0
+
+
+def _recent_progress_files():
+    """Chỉ trả file tiến độ được sửa trong PROGRESS_KEEP_DAYS ngày (không đọc hết mọi file mỗi phút)."""
+    if not os.path.isdir(STORY_PROGRESS_DIR):
+        return []
+    cutoff = time.time() - PROGRESS_KEEP_DAYS * 86400
+    out = []
+    for filename in os.listdir(STORY_PROGRESS_DIR):
+        if not re.fullmatch(r"[A-Za-z0-9_]+\.json", filename):
+            continue
+        try:
+            if os.path.getmtime(os.path.join(STORY_PROGRESS_DIR, filename)) >= cutoff:
+                out.append(filename)
+        except OSError:
+            continue
+    return out
+
+
+def prune_old_progress():
+    """Xóa file tiến độ CŨ của bài đã xong (đã đăng web đủ, hoặc đã hoàn tất truyện và không còn cần đăng bù).
+    Bài chưa xong thì giữ lại. Kho truyện (story_cache) không bị đụng tới."""
+    if not os.path.isdir(STORY_PROGRESS_DIR):
+        return 0
+    cutoff = time.time() - PROGRESS_KEEP_DAYS * 86400
+    removed = 0
+    for filename in os.listdir(STORY_PROGRESS_DIR):
+        if not re.fullmatch(r"[A-Za-z0-9_]+\.json", filename):
+            continue
+        path = os.path.join(STORY_PROGRESS_DIR, filename)
+        try:
+            if os.path.getmtime(path) >= cutoff:
+                continue
+            with open(path, encoding="utf-8") as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            continue
+        post_id = filename[:-5]
+        done = bool(state.get("web_publish_complete")) or (
+            post_id in story_completed and not state.get("auto_publish_eligible"))
+        if not done:
+            continue
+        try:
+            os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+    if removed:
+        print(f"[PRUNE] Đã xóa {removed} file tiến độ cũ của bài đã xong.", flush=True)
+    return removed
+
+
 def page6_test_recovery_worker():
     # Khôi phục các bài Page 6 đã có checkpoint, không phụ thuộc marker một bài cũ.
     # Chỉ thử tiếp các bài đã gửi đủ 3 TXT, chưa hoàn tất web và chưa bị chặn.
+    global _last_progress_prune
     while True:
         try:
-            if os.path.isdir(STORY_PROGRESS_DIR):
-                for filename in os.listdir(STORY_PROGRESS_DIR):
-                    if not re.fullmatch(r"[A-Za-z0-9_]+\.json", filename):
-                        continue
+            if time.time() - _last_progress_prune > 6 * 3600:
+                _last_progress_prune = time.time()
+                prune_old_progress()
+            if True:
+                for filename in _recent_progress_files():
                     post_id = filename[:-5]
                     state = _load_progress(post_id)
                     if (_web_publish_allowed(_page6_number_for_post(post_id))
