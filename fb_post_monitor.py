@@ -4640,7 +4640,8 @@ def _page6_publish_chapter_batch(post_id, state):
         state["page6_chapter_started_at"] = datetime.now(timezone.utc).isoformat()
         _save_progress(post_id, state)
         # Không dùng session retry POST: kết quả timeout có thể đã tạo đủ 3 bài.
-        _series_test_lookup(title)
+        if WEB_API_V2:  # chỉ web API mới; web cũ giữ nguyên luồng cũ
+            _series_test_lookup(title)
         print(f"[PAGE6-TEST] {post_id}: POST /api/posts mode=chapter bắt đầu", flush=True)
         resp = requests.post(
             WEB_BASE_URL + "/api/posts",
