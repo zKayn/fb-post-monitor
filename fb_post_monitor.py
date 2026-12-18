@@ -4544,6 +4544,25 @@ def _page6_bioblog_lookup_id(slug):
     return post_id
 
 
+def _series_test_lookup(title):
+    """Chỉ ĐỌC: xem trên web đã có series trùng tên với tài khoản này chưa. Không tạo, không sửa gì."""
+    try:
+        resp = requests.get(WEB_BASE_URL + "/api/series",
+                            params={"search": str(title)[:100], "author": BIOBLOG_AUTHOR_USERNAME},
+                            headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
+                            timeout=40)
+        obj = resp.json() if resp.status_code == 200 else {}
+        items = obj.get("data", []) if isinstance(obj, dict) else []
+        want = re.sub(r"\s+", " ", str(title)).strip().lower()
+        hits = [{"id": i.get("id"), "slug": i.get("slug"), "name": i.get("name"), "author": i.get("author")}
+                for i in items if isinstance(i, dict)
+                and re.sub(r"\s+", " ", str(i.get("name", ""))).strip().lower() == want]
+        print(f"[SERIES-TEST] tra cứu {title!r} (author={BIOBLOG_AUTHOR_USERNAME!r}): HTTP {resp.status_code}; "
+              f"trùng tên={hits or 'không có'}", flush=True)
+    except Exception as exc:
+        print(f"[SERIES-TEST] tra cứu lỗi, bỏ qua (chỉ đọc): {exc}", flush=True)
+
+
 def _page6_chapter_response(obj):
     """Chỉ chấp nhận đúng 3 chapter có URL riêng; không đoán slug."""
     root = obj.get("data", obj) if isinstance(obj, dict) else obj
@@ -4559,7 +4578,7 @@ def _page6_chapter_response(obj):
             candidates = root["data"]
     if len(candidates) != len(STORY_PARTS):
         raise RuntimeError(
-            "API chapter không trả đúng 3 bài (hoặc cấu trúc response chưa được hỗ trợ); "
+            f"API chapter không trả đúng {len(STORY_PARTS)} bài (hoặc cấu trúc response chưa được hỗ trợ); "
             "đã gửi request, KHÔNG tự gửi lại để tránh trùng. Kiểm tra BioBlog thủ công."
         )
     result = {}
@@ -4621,6 +4640,7 @@ def _page6_publish_chapter_batch(post_id, state):
         state["page6_chapter_started_at"] = datetime.now(timezone.utc).isoformat()
         _save_progress(post_id, state)
         # Không dùng session retry POST: kết quả timeout có thể đã tạo đủ 3 bài.
+        _series_test_lookup(title)
         print(f"[PAGE6-TEST] {post_id}: POST /api/posts mode=chapter bắt đầu", flush=True)
         resp = requests.post(
             WEB_BASE_URL + "/api/posts",
