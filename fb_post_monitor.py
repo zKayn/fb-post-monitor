@@ -5002,46 +5002,39 @@ def _slug_of(value):
 
 
 def _page6_series_check(post_id, state, titles, image_url, base_body):
-    """API mới: sau khi đăng đủ Part, kiểm tra (chỉ đọc) mỗi Part: (1) đúng series, (2) nút Previous/Next
-    trỏ đúng chương trước/sau. Part nào sai thì PUT lại (giữ nguyên slug, nội dung, link chữ).
-    Vẫn sai thì báo Telegram. Web cũ không chạy hàm này."""
+    """API mới: sau khi đăng (hoặc dùng lại link cũ) đủ Part:
+    (1) PUT mỗi Part với series_id + prev_chapter/next_chapter. Đã thấy thực tế: bài được PUT liên kết chương thì
+        nút Next/Previous hoạt động; không PUT thì Next bị khóa.
+    (2) Kiểm tra (chỉ đọc) series_id; Part nào sai series thì báo Telegram. Web cũ không chạy hàm này."""
     if not WEB_API_V2 or not state.get("series_id") or state.get("page6_series_checked"):
         return
     sid = int(state["series_id"])
     posts = state["page6_api_posts"]
     actual = {m: posts[str(m)]["url"] for m in STORY_PARTS}
-
-    def _bad():
-        out = []
-        for n in STORY_PARTS:
-            info = _bioblog_post_info(posts[str(n)]["slug"])
-            if info["series_id"] != sid:
-                out.append((n, ["series"]))
-        return out
-
+    slugs = {str(m): posts[str(m)]["slug"] for m in STORY_PARTS}
     try:
-        bad = _bad()
-        print(f"[SERIES-CHECK] {post_id}: series id={sid}; Part lỗi={bad or 'không có'}", flush=True)
-        for n, problems in bad:
+        for n in STORY_PARTS:
             rec = posts[str(n)]
             planned = state.get("page6_slugs", {}).get(str(n)) or _page6_permalink(titles[n])
+            prev_slug = slugs[str(n - 1)] if n > 2 else None
+            next_slug = slugs[str(n + 1)] if n < LAST_PART else None
             if not rec.get("id"):
                 rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
-            print(f"[SERIES-CHECK] Part {n} gắn lại series {sid}", flush=True)
             _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
-                                       image_url, planned, series_id=sid)
+                                       image_url, planned, series_id=sid,
+                                       nav_fields={"prev_chapter": prev_slug, "next_chapter": next_slug})
             _save_progress(post_id, state)
-        if bad:
-            still = _bad()
-            print(f"[SERIES-CHECK] {post_id}: sau khi sửa, còn lỗi={still or 'không có'}", flush=True)
-            if still:
-                send_error_alert("series_link_wrong",
-                    f"Bài {post_id}: Part {', '.join(str(n) for n, _ in still)} chưa đúng series. "
-                    "Các link Part vẫn đăng bình thường; kiểm tra trong trang quản trị.")
+        print(f"[SERIES-CHECK] {post_id}: đã gắn series {sid} và liên kết chương cho đủ Part", flush=True)
+        wrong = [n for n in STORY_PARTS if _bioblog_post_info(posts[str(n)]["slug"])["series_id"] != sid]
+        if wrong:
+            print(f"[SERIES-CHECK] {post_id}: Part {wrong} chưa thuộc series {sid}", flush=True)
+            send_error_alert("series_link_wrong",
+                f"Bài {post_id}: Part {', '.join(map(str, wrong))} chưa thuộc series {sid}. "
+                "Các link Part vẫn đăng bình thường; kiểm tra trong trang quản trị.")
     except Exception as exc:
-        print(f"[SERIES-CHECK] {post_id}: lỗi kiểm tra/sửa series: {exc}", flush=True)
+        print(f"[SERIES-CHECK] {post_id}: lỗi gắn series/liên kết chương: {exc}", flush=True)
         send_error_alert("series_check_failed",
-            f"Bài {post_id}: không kiểm tra/sửa được series: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
+            f"Bài {post_id}: không gắn được series/liên kết chương: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
     state["page6_series_checked"] = True
     _save_progress(post_id, state)
 
