@@ -4490,6 +4490,13 @@ def _page6_bioblog_create(post_id, part, title, content, image_url, permalink, p
     public_base = WEB_PUBLIC_URL or WEB_BASE_URL
     if not url and slug:
         url = public_base + "/blog/" + str(slug).lstrip("/")
+    # API mới: luôn dùng link trên domain BioBlog của web (theme đang kích hoạt nằm ở đó),
+    # không dùng domain rút gọn/công khai khác mà server có thể trả về. Web cũ giữ nguyên.
+    if WEB_API_V2 and slug:
+        canonical = WEB_BASE_URL + "/blog/" + str(slug).lstrip("/")
+        if url and str(url) != canonical:
+            print(f"[LINK-DOMAIN] {post_id}: server trả {url}; dùng link BioBlog {canonical}", flush=True)
+        url = canonical
     # Bài ĐÃ được tạo trên web lúc này: KHÔNG raise ở đây, nếu raise thì bài web thành mồ côi và dễ bị đăng lại.
     # Domain API (WEB_API_URL) và domain công khai (WEB_PUBLIC_URL) có thể khác nhau; chỉ cảnh báo.
     if not WEB_API_V2:
@@ -4589,6 +4596,11 @@ def _page6_chapter_response(obj):
         url = item.get("link") or item.get("frontend_link") or item.get("url") or item.get("public_url")
         if not url and slug:
             url = WEB_BASE_URL + "/blog/" + str(slug).lstrip("/")
+        if WEB_API_V2 and slug:  # API mới: link trên domain BioBlog của web
+            canonical = WEB_BASE_URL + "/blog/" + str(slug).lstrip("/")
+            if url and str(url) != canonical:
+                print(f"[LINK-DOMAIN] chapter {slug}: server trả {url}; dùng link BioBlog {canonical}", flush=True)
+            url = canonical
         if isinstance(url, str) and url.startswith("/"):
             url = WEB_BASE_URL + url
         parsed = urlparse(str(url or ""))
