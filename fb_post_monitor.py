@@ -4779,6 +4779,13 @@ def publish_page6_bioblog_test(post_id):
     def _base_body(n):
         return _to_html(_story_body(state["parts"][str(n)], n)) + "\n" + _to_html(_ending_block(n))
 
+    index_key = None
+    if WEB_API_V2:
+        index_key = _page6_index_key(base_title, [_base_body(n) for n in STORY_PARTS])
+        if _series_enabled() and not state.get("series_id"):
+            _series_id_for_story(state, post_id, base_title, image_url)
+        _page6_try_reuse(post_id, state, titles, image_url, _base_body, index_key)
+
     # Tạo theo thứ tự Part 2 -> 3 -> 4, mỗi bài gửi prev_chapter = slug bài trước (API hỗ trợ).
     for n in STORY_PARTS:
         if _series_enabled() and not state.get("series_id"):
@@ -4834,6 +4841,8 @@ def publish_page6_bioblog_test(post_id):
         _save_progress(post_id, state)
         print(f"[PAGE6-LINKS] {post_id}: đã gửi đủ URL sau khi nối chương", flush=True)
 
+    if WEB_API_V2 and index_key and all(posts[str(n)].get("slug") and posts[str(n)].get("url") for n in STORY_PARTS):
+        _page6_index_save(index_key, post_id, state, posts, image_url)
     state["web_publish_complete"] = True
     state.pop("page6_retry_after", None)
     _save_progress(post_id, state)
@@ -5017,6 +5026,144 @@ def _page6_series_check(post_id, state, titles, image_url, base_body):
             f"Bài {post_id}: không kiểm tra/gắn được series: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
     state["page6_series_checked"] = True
     _save_progress(post_id, state)
+
+
+BIOBLOG_INDEX_PATH = os.path.join(os.path.dirname(STORY_PROGRESS_DIR), "bioblog_story_index.json")
+_bioblog_index_lock = threading.Lock()
+
+
+def _index_read():
+    """Đọc chỉ mục truyện đã đăng. Trả None nếu file lỗi (để không ghi đè làm mất dữ liệu)."""
+    try:
+        with open(BIOBLOG_INDEX_PATH, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        print(f"[REUSE] không đọc được chỉ mục {BIOBLOG_INDEX_PATH}: {exc}", flush=True)
+        return None
+
+
+def _index_get(key):
+    data = _index_read()
+    return data.get(key) if data else None
+
+
+def _index_put(key, entry):
+    with _bioblog_index_lock:
+        data = _index_read()
+        if data is None:
+            print("[REUSE] không ghi chỉ mục vì file lỗi; giữ nguyên để tránh mất dữ liệu", flush=True)
+            return
+        data[key] = entry
+        os.makedirs(os.path.dirname(BIOBLOG_INDEX_PATH), exist_ok=True)
+        tmp = BIOBLOG_INDEX_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, BIOBLOG_INDEX_PATH)
+
+
+def _page6_index_key(base_title, bodies):
+    """Khóa truyện = tài khoản + tên truyện + mã băm nội dung (KHÔNG dùng ảnh)."""
+    import hashlib
+    norm = re.sub(r"\s+", " ", str(base_title)).strip().lower()
+    digest = hashlib.sha256("\n".join(bodies).encode("utf-8")).hexdigest()[:16]
+    return f"{BIOBLOG_AUTHOR_USERNAME.lower()}|{norm}|{digest}"
+
+
+def _bioblog_post_info(slug):
+    """Chỉ ĐỌC: GET /api/posts/{slug} -> id, tài khoản tác giả, series_id."""
+    resp = requests.get(WEB_BASE_URL + "/api/posts/" + str(slug).lstrip("/"),
+        headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"}, timeout=40)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Không đọc được bài {slug!r}: HTTP {resp.status_code}")
+    obj = resp.json()
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    if isinstance(data, dict) and isinstance(data.get("post"), dict):
+        data = data["post"]
+    if not isinstance(data, dict):
+        raise RuntimeError(f"Chi tiết bài {slug!r} không đúng cấu trúc")
+    author = data.get("author")
+    uname = author.get("username") if isinstance(author, dict) else author
+    sid = data.get("series_id")
+    if sid in (None, "") and isinstance(data.get("series"), dict):
+        sid = data["series"].get("id")
+    return {"id": data.get("postId") or data.get("post_id") or data.get("id"),
+            "author": str(uname or ""), "series_id": int(sid) if sid not in (None, "") else None}
+
+
+def _page6_try_reuse(post_id, state, titles, image_url, base_body, index_key):
+    """API mới: truyện đã đăng (cùng tài khoản, tên, nội dung) thì DÙNG LẠI link cũ, không POST bài mới.
+    Chỉ dùng khi kiểm tra trên web thấy đúng tài khoản và đúng series. Ảnh khác thì PUT ảnh mới (giữ nguyên slug)."""
+    entry = _index_get(index_key)
+    if not entry:
+        return False
+    parts = entry.get("parts") or {}
+    for n in STORY_PARTS:
+        p = parts.get(str(n)) or {}
+        if not (p.get("slug") and p.get("url")):
+            return False
+    if state.get("series_id") and entry.get("series_id") and int(state["series_id"]) != int(entry["series_id"]):
+        print(f"[REUSE] series khác ({state.get('series_id')} / {entry.get('series_id')}); đăng bài mới", flush=True)
+        return False
+    sid = int(state["series_id"]) if state.get("series_id") else (int(entry["series_id"]) if entry.get("series_id") else None)
+    try:
+        for n in STORY_PARTS:
+            info = _bioblog_post_info(parts[str(n)]["slug"])
+            if info["author"].strip().lstrip("@").lower() != BIOBLOG_AUTHOR_USERNAME.lower():
+                raise ValueError(f"Part {n} không thuộc tài khoản {BIOBLOG_AUTHOR_USERNAME!r}")
+            if sid and info["series_id"] != sid:
+                raise ValueError(f"Part {n} không nằm trong series {sid}")
+    except Exception as exc:
+        print(f"[REUSE] không dùng lại link cũ: {exc}; sẽ đăng bài mới", flush=True)
+        return False
+
+    posts = state["page6_api_posts"]
+    planned = {}
+    for n in STORY_PARTS:
+        p = parts[str(n)]
+        posts[str(n)] = {"id": p.get("id"), "slug": p["slug"], "url": p["url"],
+                         "nav_used": p.get("nav_used") or {}, "reused": True}
+        slug = str(p["slug"])
+        planned[str(n)] = slug[:-len(AUTHOR_SLUG_SUFFIX)] if slug.endswith(AUTHOR_SLUG_SUFFIX) else slug
+    state["page6_slugs"] = planned
+    if sid:
+        state["series_id"] = sid
+        state["series_slug"] = entry.get("series_slug")
+    state["page6_reused_from"] = index_key
+    _save_progress(post_id, state)
+    print(f"[REUSE] {post_id}: truyện đã đăng trước đó, dùng lại link cũ (không POST bài mới)", flush=True)
+
+    # Ảnh khác: cập nhật ảnh mới của bài (PUT giữ nguyên slug, nội dung và link chữ)
+    if image_url and entry.get("image") != image_url:
+        actual = {n: parts[str(n)]["url"] for n in STORY_PARTS}
+        try:
+            for n in STORY_PARTS:
+                rec = posts[str(n)]
+                if not rec.get("id"):
+                    rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
+                _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
+                                           image_url, rec["slug"], series_id=sid)
+            print(f"[REUSE] {post_id}: đã cập nhật ảnh đại diện mới cho các Part", flush=True)
+        except Exception as exc:
+            print(f"[REUSE] {post_id}: không cập nhật được ảnh mới: {exc}", flush=True)
+            send_error_alert(f"reuse_image_{post_id}",
+                f"Bài {post_id}: truyện đã đăng trước đó, nhưng không cập nhật được ảnh mới: {str(exc)[:160]}. "
+                "Link vẫn đúng; cần đổi ảnh tay trong trang quản trị nếu muốn.")
+    return True
+
+
+def _page6_index_save(index_key, post_id, state, posts, image_url):
+    """Ghi lại link đã đăng của truyện để lần đăng lại sau dùng lại."""
+    entry = {"series_id": state.get("series_id"), "series_slug": state.get("series_slug"),
+             "image": image_url or "", "post_id": post_id,
+             "updated": datetime.now(timezone.utc).isoformat(),
+             "parts": {str(n): {"id": posts[str(n)].get("id"), "slug": posts[str(n)].get("slug"),
+                                "url": posts[str(n)].get("url"),
+                                "nav_used": posts[str(n)].get("nav_used") or {}} for n in STORY_PARTS}}
+    _index_put(index_key, entry)
+    print(f"[REUSE] {post_id}: đã lưu chỉ mục truyện ({index_key.split('|')[1][:40]})", flush=True)
 
 
 _web_publishing_now = set()
