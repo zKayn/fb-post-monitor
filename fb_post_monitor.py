@@ -4905,31 +4905,38 @@ def _page6_plan_slugs(post_id, state, titles):
 
 
 def _page6_bioblog_update_post(rec, title, content, image_url, permalink, series_id=None, nav_fields=None):
-    """Sửa nội dung bài qua API công khai (token) và GIỮ NGUYÊN slug.
-    Lý do không dùng trang quản trị: PUT admin không gửi author nên server gán bài cho tài khoản đăng nhập (Admin);
-    và đăng nhập admin có thể thất bại. API này nhận author cố định, theo tài liệu: không gửi author thì bài bị gán cho
-    tài khoản của token."""
+    """Sửa bài qua API công khai (token) và GIỮ NGUYÊN slug.
+    Server tự ghép hậu tố mã tác giả vào permalink khi sửa, nên permalink phải là slug KHÔNG có hậu tố.
+    Nếu server vẫn đổi slug thì thử khôi phục bằng permalink không hậu tố; không được thì báo lỗi."""
     if not rec.get("id"):
         raise RuntimeError("Thiếu id bài để cập nhật")
-    payload = {"title": title, "content": content, "permalink": permalink,
-               "author": BIOBLOG_AUTHOR_USERNAME}
-    if image_url:
-        payload["feature_image"] = image_url
-    if series_id:
-        payload["series_id"] = int(series_id)
-    if nav_fields:
-        payload.update(nav_fields)  # prev_chapter / next_chapter (null = không có chương)
-    resp = requests.put(WEB_BASE_URL + f"/api/posts/{rec['id']}",
-        headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
-        json=payload, timeout=65)
-    if resp.status_code != 200:
-        raise RuntimeError(f"BioBlog PUT post_id={rec['id']} HTTP {resp.status_code}: {re.sub(r'<[^>]+>', ' ', resp.text or '')[:200]}")
-    obj = resp.json() if resp.content else {}
-    data = obj.get("data", obj) if isinstance(obj, dict) else {}
-    slug = data.get("slug") if isinstance(data, dict) else None
-    if slug and rec.get("slug") and str(slug) != str(rec["slug"]):
-        raise RuntimeError(f"Sửa bài làm đổi slug {rec['slug']!r} -> {slug!r}; dừng để không đổi link đã đăng")
-    print(f"[NAV-FIX] post_id={rec['id']} đã sửa nội dung, author={BIOBLOG_AUTHOR_USERNAME!r}, slug giữ {rec.get('slug')!r}", flush=True)
+    want = str(rec.get("slug") or "")
+    base = want[:-len(AUTHOR_SLUG_SUFFIX)] if want.endswith(AUTHOR_SLUG_SUFFIX) else want
+
+    def _send(perm):
+        payload = {"title": title, "content": content, "permalink": perm, "author": BIOBLOG_AUTHOR_USERNAME}
+        if image_url:
+            payload["feature_image"] = image_url
+        if series_id:
+            payload["series_id"] = int(series_id)
+        if nav_fields:
+            payload.update(nav_fields)
+        resp = requests.put(WEB_BASE_URL + f"/api/posts/{rec['id']}",
+            headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
+            json=payload, timeout=65)
+        if resp.status_code != 200:
+            raise RuntimeError(f"BioBlog PUT post_id={rec['id']} HTTP {resp.status_code}: {re.sub(r'<[^>]+>', ' ', resp.text or '')[:200]}")
+        obj = resp.json() if resp.content else {}
+        data = obj.get("data", obj) if isinstance(obj, dict) else {}
+        return data.get("slug") if isinstance(data, dict) else None
+
+    got = _send(base or permalink)
+    if want and got and str(got) != want:
+        print(f"[NAV-FIX] post_id={rec['id']}: server đổi slug {want!r} -> {got!r}; thử khôi phục", flush=True)
+        got = _send(base or permalink)
+        if str(got) != want:
+            raise RuntimeError(f"Sửa bài làm đổi slug {want!r} -> {got!r}; cần khôi phục thủ công")
+    print(f"[NAV-FIX] post_id={rec['id']} đã sửa nội dung, author={BIOBLOG_AUTHOR_USERNAME!r}, slug giữ {want!r}", flush=True)
 
 
 def _page6_fix_text_nav(post_id, state, titles, image_url, base_body):
@@ -5003,27 +5010,13 @@ def _page6_series_check(post_id, state, titles, image_url, base_body):
     sid = int(state["series_id"])
     posts = state["page6_api_posts"]
     actual = {m: posts[str(m)]["url"] for m in STORY_PARTS}
-    slugs = {str(m): posts[str(m)]["slug"] for m in STORY_PARTS}
-
-    def _nav_want(n):
-        prev_slug = slugs[str(n - 1)] if n > 2 else None
-        next_slug = slugs[str(n + 1)] if n < LAST_PART else None
-        return prev_slug, next_slug
 
     def _bad():
         out = []
         for n in STORY_PARTS:
             info = _bioblog_post_info(posts[str(n)]["slug"])
-            prev_want, next_want = _nav_want(n)
-            problems = []
             if info["series_id"] != sid:
-                problems.append("series")
-            if _slug_of(info.get("prev")) != prev_want:
-                problems.append("prev")
-            if _slug_of(info.get("next")) != next_want:
-                problems.append("next")
-            if problems:
-                out.append((n, problems))
+                out.append((n, ["series"]))
         return out
 
     try:
@@ -5032,20 +5025,18 @@ def _page6_series_check(post_id, state, titles, image_url, base_body):
         for n, problems in bad:
             rec = posts[str(n)]
             planned = state.get("page6_slugs", {}).get(str(n)) or _page6_permalink(titles[n])
-            prev_want, next_want = _nav_want(n)
             if not rec.get("id"):
                 rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
-            print(f"[SERIES-CHECK] Part {n} sửa {problems}: prev={prev_want} next={next_want}", flush=True)
+            print(f"[SERIES-CHECK] Part {n} gắn lại series {sid}", flush=True)
             _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
-                                       image_url, planned, series_id=sid,
-                                       nav_fields={"prev_chapter": prev_want, "next_chapter": next_want})
+                                       image_url, planned, series_id=sid)
             _save_progress(post_id, state)
         if bad:
             still = _bad()
             print(f"[SERIES-CHECK] {post_id}: sau khi sửa, còn lỗi={still or 'không có'}", flush=True)
             if still:
                 send_error_alert("series_link_wrong",
-                    f"Bài {post_id}: Part {', '.join(str(n) for n, _ in still)} chưa đúng series hoặc nút Previous/Next. "
+                    f"Bài {post_id}: Part {', '.join(str(n) for n, _ in still)} chưa đúng series. "
                     "Các link Part vẫn đăng bình thường; kiểm tra trong trang quản trị.")
     except Exception as exc:
         print(f"[SERIES-CHECK] {post_id}: lỗi kiểm tra/sửa series: {exc}", flush=True)
@@ -5164,28 +5155,16 @@ def _page6_try_reuse(post_id, state, titles, image_url, base_body, index_key):
     print(f"[REUSE] {post_id}: truyện đã đăng trước đó, dùng lại link cũ (không POST bài mới)", flush=True)
 
     # Ảnh khác: cập nhật ảnh mới của bài (PUT giữ nguyên slug, nội dung và link chữ)
-    if image_url and entry.get("image") != image_url:
-        actual = {n: parts[str(n)]["url"] for n in STORY_PARTS}
-        try:
-            for n in STORY_PARTS:
-                rec = posts[str(n)]
-                if not rec.get("id"):
-                    rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
-                _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
-                                           image_url, rec["slug"], series_id=sid)
-            print(f"[REUSE] {post_id}: đã cập nhật ảnh đại diện mới cho các Part", flush=True)
-        except Exception as exc:
-            print(f"[REUSE] {post_id}: không cập nhật được ảnh mới: {exc}", flush=True)
-            send_error_alert(f"reuse_image_{post_id}",
-                f"Bài {post_id}: truyện đã đăng trước đó, nhưng không cập nhật được ảnh mới: {str(exc)[:160]}. "
-                "Link vẫn đúng; cần đổi ảnh tay trong trang quản trị nếu muốn.")
+    # Dùng lại link: giữ nguyên bài và ảnh đã đăng (không PUT); chỉ mục vẫn ghi ảnh cũ.
+    state["page6_index_image_override"] = entry.get("image") or ""
     return True
 
 
 def _page6_index_save(index_key, post_id, state, posts, image_url):
     """Ghi lại link đã đăng của truyện để lần đăng lại sau dùng lại."""
     entry = {"series_id": state.get("series_id"), "series_slug": state.get("series_slug"),
-             "image": image_url or "", "post_id": post_id,
+             "image": state["page6_index_image_override"] if state.get("page6_index_image_override") is not None else (image_url or ""),
+             "post_id": post_id,
              "updated": datetime.now(timezone.utc).isoformat(),
              "parts": {str(n): {"id": posts[str(n)].get("id"), "slug": posts[str(n)].get("slug"),
                                 "url": posts[str(n)].get("url"),
