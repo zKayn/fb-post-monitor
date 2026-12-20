@@ -4399,10 +4399,20 @@ def _web_rejection(status, text):
     return None
 
 
+def _series_enabled():
+    """Series tự động: LUÔN bật cho web API mới (có WEB_API_V2); web cũ chỉ bật khi SERIES_MODE=true (như cũ)."""
+    return bool(WEB_API_V2) or SERIES_MODE
+
+
+def _series_slug(base_title):
+    """Slug series luôn có mã nhân viên (cùng quy tắc với bài): tên -> slug, rồi thêm AUTHOR_SLUG_SUFFIX."""
+    return _page6_permalink(base_title) + AUTHOR_SLUG_SUFFIX
+
+
 def _series_id_for_story(state, post_id, base_title, image_url):
     """Trả series_id của truyện: tìm theo đúng tên trên web, chưa có thì tạo. Lưu vào checkpoint để mọi Part dùng chung.
-    SERIES_MODE tắt -> trả None (giữ hành vi cũ). Lỗi thì raise để chưa đăng Part nào (tránh Part mồ côi ngoài series)."""
-    if not SERIES_MODE:
+    Chưa bật series -> trả None (giữ hành vi cũ). Lỗi thì raise để chưa đăng Part nào (tránh Part mồ côi ngoài series)."""
+    if not _series_enabled():
         return None
     if state.get("series_id"):
         return int(state["series_id"])
@@ -4411,6 +4421,7 @@ def _series_id_for_story(state, post_id, base_title, image_url):
     headers = {"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"}
     want = re.sub(r"\s+", " ", base_title).strip().lower()
     found = None
+    found_slug = None
     series_params = {"search": base_title[:100]}
     if WEB_API_V2:
         series_params["author"] = BIOBLOG_AUTHOR_USERNAME  # API mới: chỉ lấy series của đúng tài khoản nhân viên
@@ -4422,6 +4433,7 @@ def _series_id_for_story(state, post_id, base_title, image_url):
     for item in (obj.get("data") or []) if isinstance(obj, dict) else []:
         if re.sub(r"\s+", " ", str(item.get("name", ""))).strip().lower() == want:
             found = int(item["id"])
+            found_slug = item.get("slug")
             break
     if found is None:
         payload = {"title": base_title, "description": "", "seo_title": base_title[:150],
@@ -4432,6 +4444,7 @@ def _series_id_for_story(state, post_id, base_title, image_url):
             payload["category_id"] = int(SERIES_CATEGORY_ID)
         if WEB_API_V2:
             payload["author"] = BIOBLOG_AUTHOR_USERNAME  # API mới: series thuộc đúng tài khoản nhân viên
+            payload["slug"] = _series_slug(base_title)  # API mới: slug có mã nhân viên, không để server tự sinh (tránh "-1")
         # Không retry POST: nếu lần này tạo được nhưng mất phản hồi, lần sau tra cứu theo tên sẽ thấy series đó.
         resp = requests.post(WEB_BASE_URL + "/api/series", json=payload, headers=headers, timeout=40)
         if resp.status_code not in (200, 201):
@@ -4439,9 +4452,12 @@ def _series_id_for_story(state, post_id, base_title, image_url):
         data = resp.json()
         data = data.get("data", data) if isinstance(data, dict) else {}
         found = int(data.get("id"))
+        found_slug = data.get("slug")
     state["series_id"] = found
+    state["series_slug"] = found_slug
     _save_progress(post_id, state)
-    print(f"[SERIES] {post_id}: dùng series id={found} cho truyện {base_title!r}", flush=True)
+    series_link = (WEB_BASE_URL + "/series/" + str(found_slug).lstrip("/")) if found_slug else "(chưa rõ slug)"
+    print(f"[SERIES] {post_id}: dùng series id={found} slug={found_slug!r} cho truyện {base_title!r}; link {series_link}", flush=True)
     return found
 
 
@@ -4765,8 +4781,8 @@ def publish_page6_bioblog_test(post_id):
 
     # Tạo theo thứ tự Part 2 -> 3 -> 4, mỗi bài gửi prev_chapter = slug bài trước (API hỗ trợ).
     for n in STORY_PARTS:
-        if SERIES_MODE and not state.get("series_id"):
-            series_id = _series_id_for_story(state, post_id, base_title, image_url)
+        if _series_enabled() and not state.get("series_id"):
+            _series_id_for_story(state, post_id, base_title, image_url)
         k = str(n)
         if posts.get(k, {}).get("url"):
             continue
@@ -4802,6 +4818,7 @@ def publish_page6_bioblog_test(post_id):
         raise RuntimeError("Ba chương có URL trùng; dừng liên kết")
 
     _page6_fix_text_nav(post_id, state, titles, image_url, _base_body)
+    _page6_series_check(post_id, state, titles, image_url, _base_body)
 
     # Chuỗi chương do SERVER tự đồng bộ 2 chiều: gửi prev_chapter=slug bài trước khi tạo thì bài trước
     # tự có next_chapter trỏ lại (theo tài liệu API). Không cần PUT admin nữa.
@@ -4878,7 +4895,7 @@ def _page6_plan_slugs(post_id, state, titles):
     return {n: planned[str(n)] for n in STORY_PARTS}
 
 
-def _page6_bioblog_update_post(rec, title, content, image_url, permalink):
+def _page6_bioblog_update_post(rec, title, content, image_url, permalink, series_id=None):
     """Sửa nội dung bài qua API công khai (token) và GIỮ NGUYÊN slug.
     Lý do không dùng trang quản trị: PUT admin không gửi author nên server gán bài cho tài khoản đăng nhập (Admin);
     và đăng nhập admin có thể thất bại. API này nhận author cố định, theo tài liệu: không gửi author thì bài bị gán cho
@@ -4889,6 +4906,8 @@ def _page6_bioblog_update_post(rec, title, content, image_url, permalink):
                "author": BIOBLOG_AUTHOR_USERNAME}
     if image_url:
         payload["feature_image"] = image_url
+    if series_id:
+        payload["series_id"] = int(series_id)
     resp = requests.put(WEB_BASE_URL + f"/api/posts/{rec['id']}",
         headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
         json=payload, timeout=65)
@@ -4936,6 +4955,67 @@ def _page6_fix_text_nav(post_id, state, titles, image_url, base_body):
                 f"(web đặt link khác dự đoán) và không tự sửa được: {str(exc)[:200]}. "
                 f"Link đúng: " + " | ".join(f"PART {m}: {actual[m]}" for m in STORY_PARTS))
     state["page6_text_nav_checked"] = True
+    _save_progress(post_id, state)
+
+
+def _bioblog_post_series_id(slug):
+    """Chỉ ĐỌC: GET /api/posts/{slug} trả series_id của bài (None nếu không có / lỗi)."""
+    resp = requests.get(WEB_BASE_URL + "/api/posts/" + str(slug).lstrip("/"),
+        headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"}, timeout=40)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Kiểm tra series slug {slug!r}: HTTP {resp.status_code}")
+    obj = resp.json()
+    data = obj.get("data", obj) if isinstance(obj, dict) else {}
+    if isinstance(data, dict) and isinstance(data.get("post"), dict):
+        data = data["post"]
+    if not isinstance(data, dict):
+        return None
+    sid = data.get("series_id")
+    if sid in (None, "") and isinstance(data.get("series"), dict):
+        sid = data["series"].get("id")
+    return int(sid) if sid not in (None, "") else None
+
+
+def _page6_series_check(post_id, state, titles, image_url, base_body):
+    """API mới: sau khi đăng đủ Part, kiểm tra (chỉ đọc) mọi Part đã nằm trong đúng series.
+    Part nào thiếu thì gắn lại bằng PUT (giữ nguyên slug, nội dung và link chữ), rồi kiểm tra lại.
+    Vẫn thiếu thì báo Telegram. Web cũ không chạy hàm này."""
+    if not WEB_API_V2 or not state.get("series_id") or state.get("page6_series_checked"):
+        return
+    sid = int(state["series_id"])
+    posts = state["page6_api_posts"]
+    actual = {m: posts[str(m)]["url"] for m in STORY_PARTS}
+
+    def _missing():
+        out = []
+        for n in STORY_PARTS:
+            if _bioblog_post_series_id(posts[str(n)]["slug"]) != sid:
+                out.append(n)
+        return out
+
+    try:
+        missing = _missing()
+        print(f"[SERIES-CHECK] {post_id}: series id={sid}; Part thiếu series={missing or 'không có'}", flush=True)
+        for n in missing:
+            rec = posts[str(n)]
+            planned = state.get("page6_slugs", {}).get(str(n)) or _page6_permalink(titles[n])
+            if not rec.get("id"):
+                rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
+            _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
+                                       image_url, planned, series_id=sid)
+            _save_progress(post_id, state)
+        if missing:
+            still = _missing()
+            print(f"[SERIES-CHECK] {post_id}: sau khi gắn lại, Part còn thiếu series={still or 'không có'}", flush=True)
+            if still:
+                send_error_alert("series_link_wrong",
+                    f"Bài {post_id}: Part {', '.join(map(str, still))} chưa nằm trong series (id {sid}). "
+                    f"Kiểm tra series trên web; các link Part vẫn đăng bình thường.")
+    except Exception as exc:
+        print(f"[SERIES-CHECK] {post_id}: lỗi kiểm tra/gắn series: {exc}", flush=True)
+        send_error_alert("series_check_failed",
+            f"Bài {post_id}: không kiểm tra/gắn được series: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
+    state["page6_series_checked"] = True
     _save_progress(post_id, state)
 
 
