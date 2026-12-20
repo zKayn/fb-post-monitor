@@ -4904,7 +4904,7 @@ def _page6_plan_slugs(post_id, state, titles):
     return {n: planned[str(n)] for n in STORY_PARTS}
 
 
-def _page6_bioblog_update_post(rec, title, content, image_url, permalink, series_id=None):
+def _page6_bioblog_update_post(rec, title, content, image_url, permalink, series_id=None, nav_fields=None):
     """Sửa nội dung bài qua API công khai (token) và GIỮ NGUYÊN slug.
     Lý do không dùng trang quản trị: PUT admin không gửi author nên server gán bài cho tài khoản đăng nhập (Admin);
     và đăng nhập admin có thể thất bại. API này nhận author cố định, theo tài liệu: không gửi author thì bài bị gán cho
@@ -4917,6 +4917,8 @@ def _page6_bioblog_update_post(rec, title, content, image_url, permalink, series
         payload["feature_image"] = image_url
     if series_id:
         payload["series_id"] = int(series_id)
+    if nav_fields:
+        payload.update(nav_fields)  # prev_chapter / next_chapter (null = không có chương)
     resp = requests.put(WEB_BASE_URL + f"/api/posts/{rec['id']}",
         headers={"Authorization": "Bearer " + BIOBLOG_API_TOKEN, "Accept": "application/json"},
         json=payload, timeout=65)
@@ -4985,45 +4987,70 @@ def _bioblog_post_series_id(slug):
     return int(sid) if sid not in (None, "") else None
 
 
+def _slug_of(value):
+    """Lấy slug từ slug hoặc URL (ví dụ https://.../blog/abc -> abc)."""
+    if not value:
+        return None
+    return str(value).rstrip("/").split("/")[-1] or None
+
+
 def _page6_series_check(post_id, state, titles, image_url, base_body):
-    """API mới: sau khi đăng đủ Part, kiểm tra (chỉ đọc) mọi Part đã nằm trong đúng series.
-    Part nào thiếu thì gắn lại bằng PUT (giữ nguyên slug, nội dung và link chữ), rồi kiểm tra lại.
-    Vẫn thiếu thì báo Telegram. Web cũ không chạy hàm này."""
+    """API mới: sau khi đăng đủ Part, kiểm tra (chỉ đọc) mỗi Part: (1) đúng series, (2) nút Previous/Next
+    trỏ đúng chương trước/sau. Part nào sai thì PUT lại (giữ nguyên slug, nội dung, link chữ).
+    Vẫn sai thì báo Telegram. Web cũ không chạy hàm này."""
     if not WEB_API_V2 or not state.get("series_id") or state.get("page6_series_checked"):
         return
     sid = int(state["series_id"])
     posts = state["page6_api_posts"]
     actual = {m: posts[str(m)]["url"] for m in STORY_PARTS}
+    slugs = {str(m): posts[str(m)]["slug"] for m in STORY_PARTS}
 
-    def _missing():
+    def _nav_want(n):
+        prev_slug = slugs[str(n - 1)] if n > 2 else None
+        next_slug = slugs[str(n + 1)] if n < LAST_PART else None
+        return prev_slug, next_slug
+
+    def _bad():
         out = []
         for n in STORY_PARTS:
-            if _bioblog_post_series_id(posts[str(n)]["slug"]) != sid:
-                out.append(n)
+            info = _bioblog_post_info(posts[str(n)]["slug"])
+            prev_want, next_want = _nav_want(n)
+            problems = []
+            if info["series_id"] != sid:
+                problems.append("series")
+            if _slug_of(info.get("prev")) != prev_want:
+                problems.append("prev")
+            if _slug_of(info.get("next")) != next_want:
+                problems.append("next")
+            if problems:
+                out.append((n, problems))
         return out
 
     try:
-        missing = _missing()
-        print(f"[SERIES-CHECK] {post_id}: series id={sid}; Part thiếu series={missing or 'không có'}", flush=True)
-        for n in missing:
+        bad = _bad()
+        print(f"[SERIES-CHECK] {post_id}: series id={sid}; Part lỗi={bad or 'không có'}", flush=True)
+        for n, problems in bad:
             rec = posts[str(n)]
             planned = state.get("page6_slugs", {}).get(str(n)) or _page6_permalink(titles[n])
+            prev_want, next_want = _nav_want(n)
             if not rec.get("id"):
                 rec["id"] = _page6_bioblog_lookup_id(rec["slug"])
+            print(f"[SERIES-CHECK] Part {n} sửa {problems}: prev={prev_want} next={next_want}", flush=True)
             _page6_bioblog_update_post(rec, titles[n], base_body(n) + "\n" + _page6_navigation(n, actual),
-                                       image_url, planned, series_id=sid)
+                                       image_url, planned, series_id=sid,
+                                       nav_fields={"prev_chapter": prev_want, "next_chapter": next_want})
             _save_progress(post_id, state)
-        if missing:
-            still = _missing()
-            print(f"[SERIES-CHECK] {post_id}: sau khi gắn lại, Part còn thiếu series={still or 'không có'}", flush=True)
+        if bad:
+            still = _bad()
+            print(f"[SERIES-CHECK] {post_id}: sau khi sửa, còn lỗi={still or 'không có'}", flush=True)
             if still:
                 send_error_alert("series_link_wrong",
-                    f"Bài {post_id}: Part {', '.join(map(str, still))} chưa nằm trong series (id {sid}). "
-                    f"Kiểm tra series trên web; các link Part vẫn đăng bình thường.")
+                    f"Bài {post_id}: Part {', '.join(str(n) for n, _ in still)} chưa đúng series hoặc nút Previous/Next. "
+                    "Các link Part vẫn đăng bình thường; kiểm tra trong trang quản trị.")
     except Exception as exc:
-        print(f"[SERIES-CHECK] {post_id}: lỗi kiểm tra/gắn series: {exc}", flush=True)
+        print(f"[SERIES-CHECK] {post_id}: lỗi kiểm tra/sửa series: {exc}", flush=True)
         send_error_alert("series_check_failed",
-            f"Bài {post_id}: không kiểm tra/gắn được series: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
+            f"Bài {post_id}: không kiểm tra/sửa được series: {str(exc)[:200]}. Các link Part vẫn đã đăng.")
     state["page6_series_checked"] = True
     _save_progress(post_id, state)
 
@@ -5090,7 +5117,8 @@ def _bioblog_post_info(slug):
     if sid in (None, "") and isinstance(data.get("series"), dict):
         sid = data["series"].get("id")
     return {"id": data.get("postId") or data.get("post_id") or data.get("id"),
-            "author": str(uname or ""), "series_id": int(sid) if sid not in (None, "") else None}
+            "author": str(uname or ""), "series_id": int(sid) if sid not in (None, "") else None,
+            "prev": data.get("prev_chapter"), "next": data.get("next_chapter")}
 
 
 def _page6_try_reuse(post_id, state, titles, image_url, base_body, index_key):
